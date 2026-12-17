@@ -78,8 +78,7 @@ export class PerpetualController {
 
   @Get(':id/position')
   async position(@Param('id') id: string, @Query('address') address: string) {
-    if (!address) throw new BadRequestException('address query param is required');
-    if (!isValidStellarAddress(address)) throw new BadRequestException('address query param is not a valid Stellar address');
+    if (!address?.trim()) throw new BadRequestException('address query param is required');
     const [yes, no] = await this.stellar.getPerpetualPosition(id, address);
     return { yes: yes.toString(), no: no.toString() };
   }
