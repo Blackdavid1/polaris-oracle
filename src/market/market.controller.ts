@@ -16,14 +16,44 @@ import { ConfigService } from '@nestjs/config';
 import { MarketService } from './market.service';
 import { MarketFactoryService } from './market-factory.service';
 import { StellarService } from './stellar.service';
+import { isValidStellarAddress } from './stellar-address';
 import { FaucetService } from './faucet.service';
 import { AdminGuard } from './admin.guard';
 import { CreateMarketDto } from './dto/create-market.dto';
 import { WatchMarketDto } from './dto/watch-market.dto';
 import { FaucetDto } from './dto/faucet.dto';
 import { OddsSnapshotRepository } from './odds-snapshot.repository';
+import { AdminActivityRepository } from './admin-activity.repository';
 
 @Controller('markets')
+/**
+ * Admin action handlers for Market lifecycle management.
+ *
+ * - `create`  : Deploys a new market contract and initializes it.
+ *               Preconditions: valid market DTO, sufficient vault funds.
+ *               Side effects: on-chain contract deployment, vault fund transfer,
+ *               and persistent repository entry creation.
+ *
+ * - `runFactory` : Triggers the MarketFactoryService to sweep the feed catalog
+ *                  and optionally create markets immediately. No on-chain
+ *                  effect beyond whatever markets the factory decides to deploy.
+ *
+ * - `settle` : Settles a resolved market against the latest Lazer price.
+ *              Preconditions: market must be in `settling` state, Lazer price
+ *              available. Side effects: on-chain `settle` call, updates market
+ *              status, records settlement check activity.
+ *
+ * - `cancel` : Force‑cancels a market as a liveness backstop. Preconditions:
+ *              market not already settled or cancelled. Side effects: on-chain
+ *              `cancel` call, status transition, possible vault fund refunds.
+ *
+ * - `watch`  : Starts tracking an already‑deployed market contract. Preconditions:
+ *              contract address valid and reachable. Side effects: adds market
+ *              to the repository, begins state polling.
+ *
+ * These handlers are guarded by `AdminGuard` and mutate on‑chain state or
+ * persistent storage; they therefore require explicit admin authorization.
+ */
 export class MarketController {
   constructor(
     private readonly markets: MarketService,
@@ -32,6 +62,7 @@ export class MarketController {
     private readonly faucet: FaucetService,
     private readonly config: ConfigService,
     private readonly oddsSnapshots: OddsSnapshotRepository,
+    private readonly activity: AdminActivityRepository,
   ) {}
 
   private validateId(id: string) {
@@ -42,11 +73,30 @@ export class MarketController {
 
 
   @Get()
-  list(@Query('feedId') feedId?: string) {
-    if (feedId === undefined) return this.markets.list();
-    const parsed = Number(feedId);
-    if (Number.isNaN(parsed)) throw new BadRequestException('feedId must be a number');
-    return this.markets.list(parsed);
+  list(
+    @Query('feedId') feedId?: string,
+    @Query('status') statusParam?: string,
+    @Query('limit') limitParam?: string,
+    @Query('before') before?: string,
+  ) {
+    // Legacy feedId path — kept for backward compatibility.
+    if (feedId !== undefined) {
+      const parsed = Number(feedId);
+      if (Number.isNaN(parsed)) throw new BadRequestException('feedId must be a number');
+      return this.markets.list(parsed);
+    }
+
+    // New paginated + filtered path.
+    if (statusParam !== undefined || limitParam !== undefined || before !== undefined) {
+      const status = statusParam ? statusParam.split(',').map((s) => s.trim()) : undefined;
+      const limit = limitParam !== undefined ? Number(limitParam) : 50;
+      if (Number.isNaN(limit) || limit < 1 || limit > 500) {
+        throw new BadRequestException('limit must be a number between 1 and 500');
+      }
+      return this.markets.listPaginated({ status, limit, before });
+    }
+
+    return this.markets.list();
   }
 
   @Get(':id')
@@ -148,6 +198,13 @@ export class MarketController {
       feedId,
     });
 
+    this.activity.recordAdminAction({
+      action: 'create',
+      targetContractId: contractId,
+      paramsJson: JSON.stringify(dto),
+      result: 'ok',
+    });
+
     return { ...watched, initTxHash };
   }
 
@@ -155,20 +212,70 @@ export class MarketController {
   @UseGuards(AdminGuard)
   @HttpCode(200)
   async runFactory() {
-    return this.factory.run();
+    const result = await this.factory.run();
+    this.activity.recordAdminAction({ action: 'factory/run', result: 'ok' });
+    return result;
+  }
+
+  @Post('factory/pause')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  pauseFactory() {
+    return this.factory.pause();
+  }
+
+  @Post('factory/resume')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  resumeFactory() {
+    return this.factory.resume();
+  }
+
+  /**
+   * Retry settle/cancel for every pending market in one admin call (#180).
+   * Markets past grace are tried for cancel; others are tried for settle.
+   * Processed sequentially so sequence-number collisions on the shared
+   * source account are avoided.
+   */
+  @Post('pending/retry')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async retryPending() {
+    const pending = this.markets.list().filter((m) => m.status === 'pending');
+    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
+    const now = Date.now();
+
+    for (const m of pending) {
+      const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
+      const action: 'settle' | 'cancel' = now > graceEndMs ? 'cancel' : 'settle';
+      try {
+        if (action === 'cancel') {
+          await this.markets.triggerCancel(m.contractId);
+        } else {
+          await this.markets.triggerSettle(m.contractId);
+        }
+        results.push({ contractId: m.contractId, action, outcome: 'ok' });
+      } catch (err) {
+        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
+      }
+    }
+
+    return { processed: results.length, results };
   }
 
   @Post('watch')
   @UseGuards(AdminGuard)
   async watch(@Body() dto: WatchMarketDto) {
     const state = await this.stellar.getMarketState(dto.contractId);
-    return this.markets.watch({
+    const watched = this.markets.watch({
       contractId: dto.contractId,
       strikePriceCents: state.strikePrice,
       expiry: Number(state.expiry),
       gracePeriodSecs: Number(state.gracePeriod),
       feedId: state.feedId,
     });
+    this.activity.recordAdminAction({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
+    return watched;
   }
 
   @Post(':id/settle')
@@ -177,6 +284,7 @@ export class MarketController {
   async settle(@Param('id') id: string) {
     this.validateId(id);
     await this.markets.triggerSettle(id);
+    this.activity.recordAdminAction({ action: 'settle', targetContractId: id, result: 'ok' });
     return this.markets.get(id);
   }
 
@@ -186,6 +294,51 @@ export class MarketController {
   async cancel(@Param('id') id: string) {
     this.validateId(id);
     await this.markets.triggerCancel(id);
+    this.activity.recordAdminAction({ action: 'cancel', targetContractId: id, result: 'ok' });
     return this.markets.get(id);
+  }
+
+  // ── #179: factory pause / resume ──────────────────────────────────────────
+
+  @Post('factory/pause')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  pauseFactory() {
+    this.factory.pause();
+    return { paused: true };
+  }
+
+  @Post('factory/resume')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  resumeFactory() {
+    this.factory.resume();
+    return { paused: false };
+  }
+
+  // ── #180: bulk pending retry ───────────────────────────────────────────────
+
+  @Post('pending/retry')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async retryPending() {
+    const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
+    const results: { contractId: string; outcome: string; error?: string }[] = [];
+    const now = Date.now();
+    for (const m of pending) {
+      try {
+        const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
+        if (pastGrace) {
+          await this.markets.triggerCancel(m.contractId);
+          results.push({ contractId: m.contractId, outcome: 'cancel' });
+        } else {
+          await this.markets.triggerSettle(m.contractId);
+          results.push({ contractId: m.contractId, outcome: 'settle' });
+        }
+      } catch (err) {
+        results.push({ contractId: m.contractId, outcome: 'error', error: (err as Error).message });
+      }
+    }
+    return { processed: results.length, results };
   }
 }
