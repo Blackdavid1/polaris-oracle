@@ -62,9 +62,27 @@ export class EmailAuthController {
     return { address: result.address };
   }
 
+  /**
+   * Clears the session cookie. With `?everywhere=true` (or `{ everywhere: true }`
+   * in the body) it also bumps the wallet's `session_version`, invalidating every
+   * session token previously issued for that email — not just this browser's.
+   */
   @Post('logout')
   @HttpCode(200)
-  logout(@Res({ passthrough: true }) res: Response) {
+  async logout(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Query('everywhere') everywhereQuery?: string,
+    @Body() body?: { everywhere?: boolean },
+  ) {
+    const everywhere =
+      everywhereQuery === 'true' || everywhereQuery === '1' || body?.everywhere === true;
+    if (everywhere) {
+      const session = this.emailAuth.verifySession(readCookie(req, SESSION_COOKIE));
+      if (session) {
+        await this.emailAuth.logoutEverywhere(session.email);
+      }
+    }
     res.clearCookie(SESSION_COOKIE, this.cookieOptions());
     return { ok: true };
   }
@@ -158,7 +176,7 @@ export class EmailAuthController {
     return {
       httpOnly: true,
       secure: this.config.get<boolean>('cookieSecure')!,
-      sameSite: this.config.get<'none' | 'lax'>('cookieSameSite')!,
+      sameSite: this.config.get<'none' | 'lax' | 'strict'>('cookieSameSite')!,
       maxAge: this.config.get<number>('sessionTtlSecs')! * 1000,
       path: '/',
     };

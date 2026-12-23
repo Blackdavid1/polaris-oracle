@@ -33,6 +33,8 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_settlement_attempts_created_at ON settlement_attempts(created_at);
   `,
+  // 3: per-wallet session version, used to revoke all existing sessions
+  `ALTER TABLE email_wallets ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /**
