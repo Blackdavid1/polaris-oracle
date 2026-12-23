@@ -242,6 +242,9 @@ export class EmailAuthService {
     email: string,
     code: string | undefined,
   ): Promise<{ privateKeyHex: string; walletAddress: string; format: 'raw-p256-scalar-hex' }> {
+    // Canonicalize here too: sessions issued before the #119 canonicalization
+    // carry the raw email (e.g. `jane.doe@gmail.com`), and the repository keys
+    // wallets, export rate-limits and audit rows by the canonical form.
     const normalized = canonicalizeEmail(email);
     const walletRow = this.repo.getWallet(normalized);
     if (!walletRow) {
@@ -299,7 +302,8 @@ export class EmailAuthService {
   }
 
   private async getOrCreateWallet(email: string): Promise<string> {
-    const existing = this.repo.getWallet(email);
+    const normalized = canonicalizeEmail(email);
+    const existing = this.repo.getWallet(normalized);
     if (existing) return existing.address;
 
     const { privateKey, publicKey } = generateP256Keypair();
@@ -310,7 +314,7 @@ export class EmailAuthService {
 
     const address = await this.stellar.deployWallet(factoryId, publicKey);
     const encrypted = encryptAtRest(privateKey, this.config.get<string>('emailWalletEncKeyHex')!);
-    this.repo.saveWallet(email, address, publicKey.toString('hex'), encrypted);
+    this.repo.saveWallet(normalized, address, publicKey.toString('hex'), encrypted);
     this.logger.log(`deployed custodial wallet ${address} for a new email login`);
 
     // Best-effort: a fresh wallet holds 0 XLM and the market's `buy` pulls

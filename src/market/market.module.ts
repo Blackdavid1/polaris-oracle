@@ -89,8 +89,18 @@ class RpcReadCache {
     ...databaseProviders,
     {
       provide: EMAIL_SENDER,
-      useFactory: (config: ConfigService, consoleSender: ConsoleEmailSender, resendSender: ResendEmailSender) =>
-        config.get<string>('emailProvider') === 'resend' ? resendSender : consoleSender,
+      useFactory: (config: ConfigService, consoleSender: ConsoleEmailSender, resendSender: ResendEmailSender) => {
+        const provider = config.get<string>('emailProvider');
+        if (provider === 'resend') {
+          return resendSender;
+        }
+        if (provider === 'console') {
+          return consoleSender;
+        }
+        throw new Error(
+          `Unsupported EMAIL_PROVIDER "${String(provider)}". Allowed values are: console, resend.`,
+        );
+      },
       inject: [ConfigService, ConsoleEmailSender, ResendEmailSender],
     },
   ],
