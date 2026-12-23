@@ -381,9 +381,27 @@ export class MarketController {
   @HttpCode(200)
   async settle(@Param('id') id: string) {
     this.validateId(id);
-    await this.markets.triggerSettle(id);
-    await this.recordAdminActionBestEffort({ action: 'settle', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
+    const outcome = await this.markets.triggerSettle(id);
+    const market = this.markets.get(id);
+    const failed = outcome === 'failed';
+    await this.recordAdminActionBestEffort({
+      action: 'settle',
+      targetContractId: id,
+      result: failed ? 'failed' : 'ok',
+      paramsJson: JSON.stringify({ outcome, lastError: market?.lastError ?? null }),
+    });
+    if (failed) {
+      throw new HttpException(
+        {
+          ok: false,
+          outcome,
+          lastError: market?.lastError ?? null,
+          market,
+        },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    return market;
   }
 
   @Post(':id/cancel')
@@ -391,9 +409,27 @@ export class MarketController {
   @HttpCode(200)
   async cancel(@Param('id') id: string) {
     this.validateId(id);
-    await this.markets.triggerCancel(id);
-    await this.recordAdminActionBestEffort({ action: 'cancel', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
+    const outcome = await this.markets.triggerCancel(id);
+    const market = this.markets.get(id);
+    const failed = outcome === 'failed';
+    await this.recordAdminActionBestEffort({
+      action: 'cancel',
+      targetContractId: id,
+      result: failed ? 'failed' : 'ok',
+      paramsJson: JSON.stringify({ outcome, lastError: market?.lastError ?? null }),
+    });
+    if (failed) {
+      throw new HttpException(
+        {
+          ok: false,
+          outcome,
+          lastError: market?.lastError ?? null,
+          market,
+        },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    return market;
   }
 
   // ── #180: bulk pending retry ───────────────────────────────────────────────
@@ -405,27 +441,31 @@ export class MarketController {
    * source account are avoided.
    *
    * Response shape:
-   * `{ processed: number, results: Array<{ contractId: string, outcome: 'cancel' | 'settle' | 'error', error?: string }> }`
+   * `{ processed: number, results: Array<{ contractId: string, action: 'settle' | 'cancel', outcome: 'ok' | 'error', error?: string }> }`
    */
   @Post('pending/retry')
   @UseGuards(AdminGuard)
   @HttpCode(200)
   async retryPending() {
     const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
-    const results: { contractId: string; outcome: string; error?: string }[] = [];
+    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
     const now = Date.now();
     for (const m of pending) {
+      const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
+      const action: 'settle' | 'cancel' = pastGrace ? 'cancel' : 'settle';
       try {
-        const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
-        if (pastGrace) {
-          await this.markets.triggerCancel(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'cancel' });
+        const outcome =
+          action === 'cancel'
+            ? await this.markets.triggerCancel(m.contractId)
+            : await this.markets.triggerSettle(m.contractId);
+        if (outcome === 'failed') {
+          const lastError = this.markets.get(m.contractId)?.lastError ?? 'operation failed';
+          results.push({ contractId: m.contractId, action, outcome: 'error', error: lastError });
         } else {
-          await this.markets.triggerSettle(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'settle' });
+          results.push({ contractId: m.contractId, action, outcome: 'ok' });
         }
       } catch (err) {
-        results.push({ contractId: m.contractId, outcome: 'error', error: (err as Error).message });
+        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
       }
     }
     return { processed: results.length, results };
