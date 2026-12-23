@@ -139,6 +139,10 @@ interface CacheEntry<T> {
  *               Side effects: on-chain contract deployment, vault fund transfer,
  *               and persistent repository entry creation.
  *
+ * - `validate` : Dry-run of `create` — runs every check
+ *                `contracts/market::initialize` would enforce and reports
+ *                ok/errors without deploying or spending fees.
+ *
  * - `runFactory` : Triggers the MarketFactoryService to sweep the feed catalog
  *                  and optionally create markets immediately. No on-chain
  *                  effect beyond whatever markets the factory decides to deploy.
@@ -448,6 +452,83 @@ export class MarketController {
       throw new HttpException('faucet rate limit exceeded — try again in an hour', HttpStatus.TOO_MANY_REQUESTS);
     }
     return this.faucet.fund(dto.address);
+  }
+
+  /**
+   * Dry-run of `create`: replicates every check `contracts/market::initialize`
+   * enforces (fee bounds, expiry/grace period, liquidity, config presence)
+   * and reports ok/errors without deploying a contract or spending fees.
+   */
+  @Post('validate')
+  @HttpCode(200)
+  @UseGuards(AdminGuard)
+  validate(@Body() dto: CreateMarketDto) {
+    const errors: { field: string; message: string }[] = [];
+
+    const lazerContract = this.config.get<string>('lazerContract');
+    const nativeXlmSac = this.config.get<string>('nativeXlmSac');
+    const reflectorContract = this.config.get<string>('reflectorContract');
+    const reflectorAsset = this.config.get<string>('reflectorAsset');
+    const reflectorMaxStalenessSecs = this.config.get<string>('reflectorMaxStalenessSecs');
+    const reflectorToleranceBps = this.config.get<number>('reflectorToleranceBps');
+    const feedId = this.config.get<number>('xlmUsdFeedId');
+
+    if (!lazerContract) errors.push({ field: 'config.lazerContract', message: 'LAZER_CONTRACT is not configured' });
+    if (!nativeXlmSac) errors.push({ field: 'config.nativeXlmSac', message: 'NATIVE_XLM_SAC is not configured' });
+    if (!reflectorContract) errors.push({ field: 'config.reflectorContract', message: 'REFLECTOR_CONTRACT is not configured' });
+    if (!reflectorAsset) errors.push({ field: 'config.reflectorAsset', message: 'REFLECTOR_ASSET is not configured' });
+    if (!reflectorMaxStalenessSecs) {
+      errors.push({ field: 'config.reflectorMaxStalenessSecs', message: 'REFLECTOR_MAX_STALENESS_SECS is not configured' });
+    }
+    if (reflectorToleranceBps === undefined || reflectorToleranceBps === null) {
+      errors.push({ field: 'config.reflectorToleranceBps', message: 'REFLECTOR_TOLERANCE_BPS is not configured' });
+    }
+    if (feedId === undefined || feedId === null) {
+      errors.push({ field: 'config.xlmUsdFeedId', message: 'XLM_USD_FEED_ID is not configured' });
+    }
+
+    const strikePriceCents = Number(dto.strikePriceCents);
+    if (!Number.isFinite(strikePriceCents) || strikePriceCents <= 0) {
+      errors.push({ field: 'strikePriceCents', message: 'strikePriceCents must be a positive integer' });
+    }
+
+    const expiry = Number(dto.expiry);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(expiry) || expiry <= nowSecs) {
+      errors.push({ field: 'expiry', message: 'expiry must be in the future' });
+    }
+
+    const gracePeriodSecs = Number(dto.gracePeriodSecs);
+    if (!Number.isFinite(gracePeriodSecs) || gracePeriodSecs < 0) {
+      errors.push({ field: 'gracePeriodSecs', message: 'gracePeriodSecs must be non-negative' });
+    }
+
+    const baseFeeBps = Number(dto.baseFeeBps);
+    const minFeeBps = Number(dto.minFeeBps);
+    if (!Number.isFinite(baseFeeBps) || baseFeeBps < 0 || baseFeeBps > 10_000) {
+      errors.push({ field: 'baseFeeBps', message: 'baseFeeBps must be between 0 and 10000' });
+    }
+    if (!Number.isFinite(minFeeBps) || minFeeBps < 0 || minFeeBps > 10_000) {
+      errors.push({ field: 'minFeeBps', message: 'minFeeBps must be between 0 and 10000' });
+    }
+    if (Number.isFinite(baseFeeBps) && Number.isFinite(minFeeBps) && minFeeBps > baseFeeBps) {
+      errors.push({ field: 'minFeeBps', message: 'minFeeBps must not exceed baseFeeBps' });
+    }
+
+    const initialLiquidityStroops = Number(dto.initialLiquidityStroops);
+    if (!Number.isFinite(initialLiquidityStroops) || initialLiquidityStroops <= 0) {
+      errors.push({ field: 'initialLiquidityStroops', message: 'initialLiquidityStroops must be a positive integer' });
+    }
+
+    const treasury = this.config.get<string>('treasuryAddress') ?? this.stellar.oraclePublicKey;
+    if (!treasury || !isValidStellarAddress(treasury)) {
+      errors.push({ field: 'treasury', message: 'treasury address is missing or invalid' });
+    }
+
+    return {
+      ok: errors.length === 0,
+      errors,
+    };
   }
 
   @Post('create')

@@ -21,6 +21,8 @@ import { FaucetService } from './faucet.service';
 import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
 import { EmailAuthService } from './email-auth.service';
 import { AdminGuard } from './admin.guard';
+import { ApiKeyGuard } from './api-key.guard';
+import { ApiKeyRepository } from './api-key.repository';
 import { MarketRepository, MARKETS_DB_PATH } from './market.repository';
 import { PerpetualRepository } from './perpetual.repository';
 import { EmailAuthRepository } from './email-auth.repository';
@@ -69,6 +71,8 @@ class RpcReadCache {
     WalletDeployRateLimiter,
     EmailAuthService,
     AdminGuard,
+    ApiKeyGuard,
+    ApiKeyRepository,
     MarketRepository,
     PerpetualRepository,
     EmailAuthRepository,

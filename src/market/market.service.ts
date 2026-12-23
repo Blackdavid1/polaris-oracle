@@ -92,6 +92,34 @@ const DRIFT_CHECK_INTERVAL_MS = 60_000;
 const BOOT_ARM_STAGGER_MS = 2_000;
 
 /**
+ * Mirrors the bounds enforced by `contracts/market::initialize` so an admin
+ * can dry-run a market-creation payload without deploying a contract or
+ * paying a transaction fee. Keep these in sync with the contract's
+ * `initialize` checks.
+ */
+export const MARKET_VALIDATION_BOUNDS = {
+  minFeeBps: 0,
+  maxFeeBps: 1_000,
+  minLiquidity: 1n,
+  maxLiquidity: 1_000_000_000_000n,
+  minGracePeriodSecs: 0,
+  maxGracePeriodSecs: 30 * 24 * 60 * 60,
+} as const;
+
+export interface MarketValidationInput {
+  feedId?: number;
+  expiry?: number;
+  feeBps?: number;
+  liquidity?: string | number | bigint;
+  gracePeriodSecs?: number;
+}
+
+export interface MarketValidationResult {
+  ok: boolean;
+  errors: string[];
+}
+
+/**
  * Owns the in-memory timer state that drives settlement automation. The
  * contract itself is the source of truth for whether a market is actually
  * resolved — this is best-effort automation on top of it, not a second
@@ -226,6 +254,68 @@ export class MarketService implements OnModuleInit {
     return this.repo.getById(contractId);
   }
 
+  /**
+   * Dry-run validation for market creation. Runs every check
+   * `contracts/market::initialize` would enforce without deploying a
+   * contract, submitting a transaction, or persisting any state.
+   */
+  validateMarketCreation(input: MarketValidationInput): MarketValidationResult {
+    const errors: string[] = [];
+    const nowSecs = Math.floor(Date.now() / 1000);
+
+    if (input.feedId === undefined || input.feedId === null || !Number.isInteger(input.feedId) || input.feedId < 0) {
+      errors.push('feedId must be a non-negative integer');
+    }
+
+    if (input.expiry === undefined || input.expiry === null || !Number.isFinite(input.expiry)) {
+      errors.push('expiry is required');
+    } else if (input.expiry <= nowSecs) {
+      errors.push(`expiry must be in the future (got ${input.expiry}, now ${nowSecs})`);
+    }
+
+    if (input.feeBps === undefined || input.feeBps === null || !Number.isInteger(input.feeBps)) {
+      errors.push('feeBps is required and must be an integer');
+    } else if (input.feeBps < MARKET_VALIDATION_BOUNDS.minFeeBps || input.feeBps > MARKET_VALIDATION_BOUNDS.maxFeeBps) {
+      errors.push(
+        `feeBps must be between ${MARKET_VALIDATION_BOUNDS.minFeeBps} and ${MARKET_VALIDATION_BOUNDS.maxFeeBps} (got ${input.feeBps})`,
+      );
+    }
+
+    if (input.liquidity === undefined || input.liquidity === null) {
+      errors.push('liquidity is required');
+    } else {
+      let liquidity: bigint;
+      try {
+        liquidity = BigInt(input.liquidity);
+      } catch {
+        errors.push(`liquidity must be an integer amount (got ${String(input.liquidity)})`);
+        liquidity = -1n;
+      }
+      if (liquidity >= 0n) {
+        if (liquidity < MARKET_VALIDATION_BOUNDS.minLiquidity) {
+          errors.push(`liquidity must be at least ${MARKET_VALIDATION_BOUNDS.minLiquidity} (got ${liquidity})`);
+        } else if (liquidity > MARKET_VALIDATION_BOUNDS.maxLiquidity) {
+          errors.push(`liquidity must be at most ${MARKET_VALIDATION_BOUNDS.maxLiquidity} (got ${liquidity})`);
+        }
+      }
+    }
+
+    if (input.gracePeriodSecs !== undefined && input.gracePeriodSecs !== null) {
+      if (!Number.isInteger(input.gracePeriodSecs)) {
+        errors.push('gracePeriodSecs must be an integer');
+      } else if (
+        input.gracePeriodSecs < MARKET_VALIDATION_BOUNDS.minGracePeriodSecs ||
+        input.gracePeriodSecs > MARKET_VALIDATION_BOUNDS.maxGracePeriodSecs
+      ) {
+        errors.push(
+          `gracePeriodSecs must be between ${MARKET_VALIDATION_BOUNDS.minGracePeriodSecs} and ${MARKET_VALIDATION_BOUNDS.maxGracePeriodSecs} (got ${input.gracePeriodSecs})`,
+        );
+      }
+    }
+
+    return { ok: errors.length === 0, errors };
+  }
+
   watch(m: Omit<WatchedMarket, 'status' | 'createdAt' | 'updatedAt'>): WatchedMarket {
     // Re-watching an already-tracked market must be a no-op, not a reset:
     // overwriting status back to 'watching' would erase a terminal market's
@@ -280,16 +370,17 @@ export class MarketService implements OnModuleInit {
     }
   }
 
-  /** Schedule a  to fire at grace-period end (plus lag buffer). Replaces any previously scheduled cancel for the same market. */
-  private scheduleCancelFallback(m: WatchedMarket): void {
-    const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
-    const fireAtMs = graceEndMs + LEDGER_LAG_BUFFER_MS;
-    const delay = Math.max(0, fireAtMs - Date.now());
-    const existing = this.cancelTimers.get(m.contractId);
-    if (existing) clearTimeout(existing);
-    this.scheduleAt(this.cancelTimers, m.contractId, fireAtMs, () => void this.tryCancel(m));
-    this.logger.log(`scheduled cancel fallback for ${m.contractId} in ${Math.round(delay / 1000)}s`);
-    this.metrics.inc('polaris_cancel_fallback_scheduled');
+  private clearTimers(contractId: string): void {
+    const settle = this.settleTimers.get(contractId);
+    if (settle) {
+      clearTimeout(settle);
+      this.settleTimers.delete(contractId);
+    }
+    const cancel = this.cancelTimers.get(contractId);
+    if (cancel) {
+      clearTimeout(cancel);
+      this.cancelTimers.delete(contractId);
+    }
   }
 
   /**

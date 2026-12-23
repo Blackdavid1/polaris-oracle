@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import Database from 'better-sqlite3';
+import { randomUUID } from 'crypto';
 import { DATABASE } from './database.provider';
 import type { MarketRow } from './market-row.types';
 import type { WatchedMarket } from './market.types';
@@ -55,6 +56,7 @@ export class MarketRepository {
         status TEXT NOT NULL,
         last_error TEXT,
         settle_tx_hash TEXT,
+        series_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -94,13 +96,21 @@ export class MarketRepository {
       );
     `);
     runMigrations(this.db);
+    const columns = this.db.prepare(`PRAGMA table_info(markets)`).all() as { name: string }[];
+    if (!columns.some((c) => c.name === 'series_id')) {
+      this.db.exec(`ALTER TABLE markets ADD COLUMN series_id TEXT`);
+    }
   }
 
   upsert(m: WatchedMarket): void {
+    const existing = this.db
+      .prepare(`SELECT series_id FROM markets WHERE contract_id = ?`)
+      .get(m.contractId) as { series_id: string | null } | undefined;
+    const seriesId = m.seriesId ?? existing?.series_id ?? randomUUID();
     this.db
       .prepare(
-        `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, created_at, updated_at)
-         VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, @lastError, @settleTxHash, @createdAt, @updatedAt)
+        `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, series_id, created_at, updated_at)
+         VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, @lastError, @settleTxHash, @seriesId, @createdAt, @updatedAt)
          ON CONFLICT(contract_id) DO UPDATE SET
            strike_price_cents = excluded.strike_price_cents,
            expiry = excluded.expiry,
@@ -109,13 +119,64 @@ export class MarketRepository {
            status = excluded.status,
            last_error = excluded.last_error,
            settle_tx_hash = excluded.settle_tx_hash,
+           series_id = COALESCE(markets.series_id, excluded.series_id),
            updated_at = excluded.updated_at`,
       )
       .run({
         ...m,
         lastError: m.lastError ?? null,
         settleTxHash: m.settleTxHash ?? null,
+        seriesId,
       });
+  }
+
+  /**
+   * Rebuild tracked-market rows from on-chain state after data loss.
+   *
+   * Only re-derivable fields (strike price, expiry, grace period, feed id,
+   * status) are written. Internal bookkeeping such as `last_error` and
+   * `settle_tx_hash` is intentionally left untouched on existing rows and
+   * left null on newly inserted rows.
+   */
+  resyncFromChain(
+    entries: {
+      contractId: string;
+      strikePriceCents: string;
+      expiry: number;
+      gracePeriodSecs: number;
+      feedId: number;
+      status: string;
+    }[],
+  ): { inserted: number; updated: number } {
+    const now = Date.now();
+    const stmt = this.db.prepare(
+      `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, series_id, created_at, updated_at)
+       VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, NULL, NULL, @seriesId, @now, @now)
+       ON CONFLICT(contract_id) DO UPDATE SET
+         strike_price_cents = excluded.strike_price_cents,
+         expiry = excluded.expiry,
+         grace_period_secs = excluded.grace_period_secs,
+         feed_id = excluded.feed_id,
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+    );
+    const existsStmt = this.db.prepare(`SELECT 1 FROM markets WHERE contract_id = ?`);
+
+    let inserted = 0;
+    let updated = 0;
+    const run = this.db.transaction((rows: typeof entries) => {
+      for (const entry of rows) {
+        const existed = existsStmt.get(entry.contractId) !== undefined;
+        stmt.run({ ...entry, now, seriesId: randomUUID() });
+        if (existed) {
+          updated += 1;
+        } else {
+          inserted += 1;
+        }
+      }
+    });
+    run(entries);
+    return { inserted, updated };
   }
 
   getAll(): WatchedMarket[] {
@@ -351,6 +412,7 @@ function rowToMarket(row: MarketRow): WatchedMarket {
     status: row.status,
     lastError: row.last_error ?? undefined,
     settleTxHash: row.settle_tx_hash ?? undefined,
+    seriesId: row.series_id ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

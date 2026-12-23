@@ -1,4 +1,4 @@
-import { Controller, Get, Logger, Query, Res, UseGuards } from '@nestjs/common';
+import { Controller, Get, Logger, Post, Query, Res, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AdminGuard } from './admin.guard';
 import { MarketRepository } from './market.repository';
@@ -106,6 +106,48 @@ export class AdminController {
     }
 
     return report;
+  }
+
+  /**
+   * Rebuilds tracked `markets`/`perpetuals` rows from live on-chain state
+   * (`get_market()`) for a list of known contract IDs — the recovery path
+   * for "SQLite file is gone or corrupted but the chain is fine" (issue #51).
+   *
+   * Only fields independently re-derivable from the contract are restored
+   * (admin, collateral, status, pool reserves); internal bookkeeping such
+   * as `lastError` is intentionally left untouched.
+   */
+  @Post('resync')
+  async resync(@Query('contractIds') contractIds?: string) {
+    const ids = (contractIds ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+
+    if (ids.length === 0) {
+      return { ok: false as const, error: 'contractIds query parameter is required' };
+    }
+
+    const resynced: string[] = [];
+    const failed: { contractId: string; error: string }[] = [];
+
+    for (const contractId of ids) {
+      try {
+        const onChain = await this.stellar.getMarket(contractId);
+        if (!onChain) {
+          failed.push({ contractId, error: 'market not found on-chain' });
+          continue;
+        }
+        this.markets.upsertFromChain(contractId, onChain);
+        resynced.push(contractId);
+      } catch (err) {
+        const message = (err as Error).message;
+        this.logger.warn(`resync failed for ${contractId}: ${message}`);
+        failed.push({ contractId, error: message });
+      }
+    }
+
+    return { ok: failed.length === 0, resynced, failed };
   }
 
   /**
