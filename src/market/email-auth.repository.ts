@@ -55,6 +55,35 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
     `);
   }
 
+  onModuleInit(): void {
+    this.sweepTimer = setInterval(() => this.purgeExpiredCodes(), EXPIRED_CODE_SWEEP_MS);
+    this.sweepTimer.unref();
+  }
+
+  onModuleDestroy(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  /**
+   * Deletes expired, never-verified login codes. Rows that are still serving
+   * as a lockout (attempts > 0) are kept even after expiry so the guess
+   * counter cannot be reset by waiting out the code's TTL.
+   */
+  purgeExpiredCodes(now = Date.now()): number {
+    const result = this.db
+      .prepare('DELETE FROM email_login_codes WHERE expires_at < ? AND attempts = 0')
+      .run(now);
+    return result.changes;
+  }
+
+  /** Alias kept for callers/tests that refer to the sweep by its older name. */
+  deleteExpiredCodes(now = Date.now()): number {
+    return this.purgeExpiredCodes(now);
+  }
+
   /**
    * Note: `attempts` is preserved on a resend while the previous row is still
    * live, so an attacker cannot refresh their guess budget just by requesting a
