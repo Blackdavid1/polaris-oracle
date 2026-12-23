@@ -26,6 +26,69 @@ import { OddsSnapshotRepository } from './odds-snapshot.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 
 /**
+ * Repeatable market-creation defaults an admin can save as a named preset.
+ * Only the fields that are conventionally shared per feed are captured here;
+ * per-market values (strike, expiry) are always supplied explicitly.
+ */
+export interface MarketTemplate {
+  id: string;
+  name: string;
+  baseFeeBps: number;
+  minFeeBps: number;
+  gracePeriodSecs: number;
+  initialLiquidityStroops: string;
+}
+
+/**
+ * Human-readable metadata for a price feed. `feedId` is a bare u32 on-chain,
+ * so this registry maps it to display-friendly fields for API consumers.
+ */
+export interface FeedMetadata {
+  feedId: number;
+  displayName: string;
+  ticker: string;
+  iconUrl: string | null;
+}
+
+/**
+ * In-memory `feed_metadata` registry keyed by feedId. Mirrors the shape of a
+ * `feed_metadata` table (feedId → display name, ticker, icon URL) so it can be
+ * swapped for a repository later without changing callers.
+ */
+const FEED_METADATA: FeedMetadata[] = [
+  {
+    feedId: 100,
+    displayName: 'XLM/USD',
+    ticker: 'XLM',
+    iconUrl: null,
+  },
+];
+
+/**
+ * In-memory template registry. Kept local to the controller so the preset
+ * feature stays self-contained; swap for a repository if persistence is
+ * needed later.
+ */
+const MARKET_TEMPLATES: MarketTemplate[] = [
+  {
+    id: 'standard',
+    name: 'Standard',
+    baseFeeBps: 100,
+    minFeeBps: 10,
+    gracePeriodSecs: 3600,
+    initialLiquidityStroops: '1000000000',
+  },
+  {
+    id: 'low-fee',
+    name: 'Low fee',
+    baseFeeBps: 50,
+    minFeeBps: 5,
+    gracePeriodSecs: 1800,
+    initialLiquidityStroops: '500000000',
+  },
+];
+
+/**
  * Short-TTL in-memory cache for the two hot Soroban RPC read paths
  * (`getMarketState` / `getPrice`). Entries expire after a few seconds so
  * callers still observe fresh chain state while bursts of identical reads
@@ -87,6 +150,27 @@ export class MarketController {
     }
   }
 
+  /**
+   * Look up human-readable metadata for a feedId. Falls back to the existing
+   * hardcoded XLM/USD behavior when no registry row exists, so the single
+   * current feed keeps working unchanged.
+   */
+  private feedMetadata(feedId: number): FeedMetadata {
+    const found = FEED_METADATA.find((m) => m.feedId === feedId);
+    if (found) return found;
+    return {
+      feedId,
+      displayName: 'XLM/USD',
+      ticker: 'XLM',
+      iconUrl: null,
+    };
+  }
+
+  private withFeedMetadata<T extends { feedId?: number }>(market: T) {
+    const feedId = market.feedId ?? this.config.get<number>('xlmUsdFeedId')!;
+    return { ...market, feedMetadata: this.feedMetadata(feedId) };
+  }
+
   private async cachedRead<T>(
     cache: Map<string, CacheEntry<T>>,
     key: string,
@@ -113,7 +197,7 @@ export class MarketController {
     if (feedId !== undefined) {
       const parsed = Number(feedId);
       if (Number.isNaN(parsed)) throw new BadRequestException('feedId must be a number');
-      return this.markets.list(parsed);
+      return this.markets.list(parsed).map((m) => this.withFeedMetadata(m));
     }
 
     // New paginated + filtered path.
@@ -123,10 +207,10 @@ export class MarketController {
       if (Number.isNaN(limit) || limit < 1 || limit > 500) {
         throw new BadRequestException('limit must be a number between 1 and 500');
       }
-      return this.markets.listPaginated({ status, limit, before });
+      return this.markets.listPaginated({ status, limit, before }).map((m) => this.withFeedMetadata(m));
     }
 
-    return this.markets.list();
+    return this.markets.list().map((m) => this.withFeedMetadata(m));
   }
 
   @Get(':id')
@@ -134,7 +218,7 @@ export class MarketController {
     this.validateId(id);
     const m = this.markets.get(id);
     if (!m) throw new NotFoundException(`no tracked market ${id}`);
-    return m;
+    return this.withFeedMetadata(m);
   }
 
   @Get(':id/state')
@@ -191,7 +275,7 @@ export class MarketController {
 
   @Post('create')
   @UseGuards(AdminGuard)
-  async create(@Body() dto: CreateMarketDto) {
+  async create(@Body() dto: CreateMarketDto & { templateId?: string }) {
     const lazerContract = this.config.get<string>('lazerContract');
     const nativeXlmSac = this.config.get<string>('nativeXlmSac');
     const treasury = this.config.get<string>('treasuryAddress') ?? this.stellar.oraclePublicKey;
@@ -203,16 +287,28 @@ export class MarketController {
       );
     }
 
+    // Resolve optional template defaults. Explicitly supplied DTO values win.
+    let template: MarketTemplate | undefined;
+    if (dto.templateId !== undefined) {
+      template = MARKET_TEMPLATES.find((t) => t.id === dto.templateId);
+      if (!template) throw new BadRequestException(`unknown templateId ${dto.templateId}`);
+    }
+
+    const baseFeeBps = dto.baseFeeBps ?? template?.baseFeeBps;
+    const minFeeBps = dto.minFeeBps ?? template?.minFeeBps;
+    const gracePeriodSecs = dto.gracePeriodSecs ?? template?.gracePeriodSecs;
+    const initialLiquidityStroops = dto.initialLiquidityStroops ?? template?.initialLiquidityStroops;
+
     const { contractId, initTxHash } = await this.stellar.deployMarket({
       strikePriceCents: BigInt(dto.strikePriceCents),
       expiry: BigInt(dto.expiry),
-      gracePeriodSecs: BigInt(dto.gracePeriodSecs),
+      gracePeriodSecs: BigInt(gracePeriodSecs),
       lazerContract,
       feedId,
-      baseFeeBps: dto.baseFeeBps,
-      minFeeBps: dto.minFeeBps,
+      baseFeeBps,
+      minFeeBps,
       treasury,
-      initialLiquidityStroops: BigInt(dto.initialLiquidityStroops),
+      initialLiquidityStroops: BigInt(initialLiquidityStroops),
       collateralAsset: nativeXlmSac,
       reflectorContract,
       reflectorAsset: this.config.get<string>('reflectorAsset')!,
@@ -224,7 +320,7 @@ export class MarketController {
       contractId,
       strikePriceCents: dto.strikePriceCents,
       expiry: dto.expiry,
-      gracePeriodSecs: dto.gracePeriodSecs,
+      gracePeriodSecs,
       feedId,
     });
 
@@ -235,7 +331,7 @@ export class MarketController {
       result: 'ok',
     });
 
-    return { ...watched, initTxHash };
+    return { ...this.withFeedMetadata(watched), initTxHash };
   }
 
   @Post('factory/run')
@@ -277,7 +373,7 @@ export class MarketController {
       feedId: state.feedId,
     });
     await this.recordAdminActionBestEffort({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
-    return watched;
+    return this.withFeedMetadata(watched);
   }
 
   @Post(':id/settle')

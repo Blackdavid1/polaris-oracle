@@ -746,6 +746,9 @@ that applies to fund-safety-critical code.
 
 ## Handsoff notes
 
+<!-- handsoff-issue-57 -->
+- #57: Multi-oracle-leg management UX for admins (rotate/add a RedStone or Reflector config post-creation)
+
 <!-- handsoff-issue-260 -->
 - #260: stellar.service.ts: deployMarket() is half-converted to deployAndInitialize(), leaving a syntax error and the old body after it
 
