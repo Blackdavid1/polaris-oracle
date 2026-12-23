@@ -92,6 +92,7 @@ export class AuthRelayService {
   ) {
     this.server = stellar.server;
     this.networkPassphrase = stellar.networkPassphrase;
+    this.accountLock = stellar.accountLock;
   }
 
   /**
@@ -225,39 +226,41 @@ export class AuthRelayService {
     const op = new Contract(contractId).call(functionName, ...scArgs);
     op.body().invokeHostFunctionOp().auth([signedEntry]);
 
-    const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
-    let tx = new TransactionBuilder(sourceAccount, {
-      fee: await this.inclusionFee(),
-      networkPassphrase: this.networkPassphrase,
-    })
-      .addOperation(op)
-      .setTimeout(60)
-      .build();
+    return this.accountLock.run(async () => {
+      const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
+      let tx = new TransactionBuilder(sourceAccount, {
+        fee: await this.inclusionFee(),
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(op)
+        .setTimeout(60)
+        .build();
 
-    const sim = await this.server.simulateTransaction(tx);
-    if (rpc.Api.isSimulationError(sim)) {
-      throw new BadRequestException(`simulation failed: ${sim.error}`);
-    }
-    tx = rpc.assembleTransaction(tx, sim).build();
-    this.stellar.signAsSponsor(tx);
+      const sim = await this.server.simulateTransaction(tx);
+      if (rpc.Api.isSimulationError(sim)) {
+        throw new BadRequestException(`simulation failed: ${sim.error}`);
+      }
+      tx = rpc.assembleTransaction(tx, sim).build();
+      this.stellar.signAsSponsor(tx);
 
-    const sendRes = await this.sendWithRetry(tx);
+      const sendRes = await this.sendWithRetry(tx);
 
-    const finalRes = await this.pollTransaction(sendRes.hash);
-    if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
-      throw new BadRequestException(`transaction ${sendRes.hash} failed on-chain: ${finalRes.status}`);
-    }
-    if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-      // Accepted by the network but not confirmed within the poll budget. It
-      // may still land on-chain, so report pending (HTTP 202) rather than a
-      // failure, which would invite a double submit.
-      this.logger.warn(
-        `transaction ${sendRes.hash} not confirmed within poll budget (status: ${finalRes.status}); returning pending`,
-      );
-      return { txHash: sendRes.hash, walletAddress, status: 'pending' };
-    }
+      const finalRes = await this.pollTransaction(sendRes.hash);
+      if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
+        throw new BadRequestException(`transaction ${sendRes.hash} failed on-chain: ${finalRes.status}`);
+      }
+      if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+        // Accepted by the network but not confirmed within the poll budget. It
+        // may still land on-chain, so report pending (HTTP 202) rather than a
+        // failure, which would invite a double submit.
+        this.logger.warn(
+          `transaction ${sendRes.hash} not confirmed within poll budget (status: ${finalRes.status}); returning pending`,
+        );
+        return { txHash: sendRes.hash, walletAddress, status: 'pending' as const };
+      }
 
-    return { txHash: sendRes.hash, walletAddress };
+      return { txHash: sendRes.hash, walletAddress };
+    });
   }
 
   /**
