@@ -52,6 +52,22 @@ export function openDatabase(path: string): Database.Database {
   return db;
 }
 
+/**
+ * Ensures the supporting index for the hot `WHERE feed_id = ? ORDER BY
+ * created_at DESC` query exists. Idempotent; safe to run on every boot.
+ */
+export function ensureMarketIndexes(db: Database.Database): void {
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_markets_feed_id ON markets(feed_id, created_at)',
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_wallet_actions_function ON wallet_actions(function)',
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_odds_snapshots_captured_at ON odds_snapshots(captured_at)',
+  );
+}
+
 /** Closes the shared handle once at shutdown (repositories no longer own it). */
 @Injectable()
 export class DatabaseCloser implements OnModuleDestroy {
@@ -65,8 +81,13 @@ export class DatabaseCloser implements OnModuleDestroy {
 export const databaseProviders: Provider[] = [
   {
     provide: DATABASE,
-    useFactory: (dbPath: string | undefined, config: ConfigService) =>
-      openDatabase(dbPath ?? config.get<string>('marketsDbFile') ?? './data/markets.db'),
+    useFactory: (dbPath: string | undefined, config: ConfigService) => {
+      const db = openDatabase(
+        dbPath ?? config.get<string>('marketsDbFile') ?? './data/markets.db',
+      );
+      ensureMarketIndexes(db);
+      return db;
+    },
     inject: [MARKETS_DB_PATH, ConfigService],
   },
   DatabaseCloser,

@@ -7,7 +7,7 @@ export class CreateMarketDto {
 
   /** Unix seconds. Must be in the future. */
   @IsInt()
-  @IsPositive()
+  @Min(Math.floor(Date.now() / 1000) + 1)
   expiry!: number;
 
   /** Seconds after expiry before permissionless cancel/refund opens. */
@@ -32,6 +32,7 @@ export class CreateMarketDto {
 
   /** Collateral pulled from the oracle keypair to seed the AMM pool, in stroops. */
   @IsNumberString()
+  @IsPositive()
   initialLiquidityStroops!: string;
 
   /**
