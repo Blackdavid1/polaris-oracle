@@ -25,6 +25,19 @@ import { FaucetDto } from './dto/faucet.dto';
 import { OddsSnapshotRepository } from './odds-snapshot.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 
+/**
+ * Short-TTL in-memory cache for the two hot Soroban RPC read paths
+ * (`getMarketState` / `getPrice`). Entries expire after a few seconds so
+ * callers still observe fresh chain state while bursts of identical reads
+ * collapse into a single RPC round-trip.
+ */
+const RPC_READ_CACHE_TTL_MS = 3_000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
 @Controller('markets')
 /**
  * Admin action handlers for Market lifecycle management.
@@ -55,6 +68,9 @@ import { AdminActivityRepository } from './admin-activity.repository';
  * persistent storage; they therefore require explicit admin authorization.
  */
 export class MarketController {
+  private readonly stateCache = new Map<string, CacheEntry<Awaited<ReturnType<StellarService['getMarketState']>>>>();
+  private readonly priceCache = new Map<string, CacheEntry<Awaited<ReturnType<StellarService['getPrice']>>>>();
+
   constructor(
     private readonly markets: MarketService,
     private readonly factory: MarketFactoryService,
@@ -71,6 +87,20 @@ export class MarketController {
     }
   }
 
+  private async cachedRead<T>(
+    cache: Map<string, CacheEntry<T>>,
+    key: string,
+    load: () => Promise<T>,
+  ): Promise<T> {
+    const now = Date.now();
+    const hit = cache.get(key);
+    if (hit && hit.expiresAt > now) {
+      return hit.value;
+    }
+    const value = await load();
+    cache.set(key, { value, expiresAt: Date.now() + RPC_READ_CACHE_TTL_MS });
+    return value;
+  }
 
   @Get()
   list(
@@ -113,7 +143,7 @@ export class MarketController {
     // getMarketState already returns a fully normalized (camelCase,
     // stringified bigints, unwrapped status) object — see StellarService's
     // normalizeMarket for why the raw contract.Spec decode needs that step.
-    return this.stellar.getMarketState(id);
+    return this.cachedRead(this.stateCache, id, () => this.stellar.getMarketState(id));
   }
 
   @Get(':id/position')
@@ -135,7 +165,7 @@ export class MarketController {
   @Get(':id/price')
   async price(@Param('id') id: string) {
     this.validateId(id);
-    const current = await this.stellar.getPrice(id);
+    const current = await this.cachedRead(this.priceCache, id, () => this.stellar.getPrice(id));
     const windowSecs = this.config.get<number>('oddsChangeWindowSecs')!;
     const past = this.oddsSnapshots.closestBefore(id, Date.now() - windowSecs * 1000);
     return {

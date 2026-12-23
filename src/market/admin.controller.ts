@@ -56,7 +56,7 @@ export class AdminController {
   ) {}
 
   @Get('overview')
-  async overview() {
+  async overview(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
     const allMarkets = this.markets.getAll();
     const marketsByStatus: Record<string, number> = {};
     for (const m of allMarkets) {
@@ -81,7 +81,7 @@ export class AdminController {
       perpetualsByStatus[p.status] = (perpetualsByStatus[p.status] ?? 0) + 1;
     }
 
-    return {
+    const report = {
       totalMarkets: allMarkets.length,
       marketsByStatus,
       totalPerpetuals: allPerpetuals.length,
@@ -91,6 +91,21 @@ export class AdminController {
       settlementChecksByOutcome: this.activity.countSettlementChecksByOutcome(),
       factoryPaused: this.factory.isPaused(),
     };
+
+    if (format === 'csv') {
+      const lines = ['field,value'];
+      for (const [key, value] of Object.entries(report)) {
+        const cell = value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+        lines.push(`${csvEscape(key)},${csvEscape(cell)}`);
+      }
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="overview.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
   /**
