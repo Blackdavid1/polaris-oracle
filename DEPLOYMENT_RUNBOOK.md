@@ -47,6 +47,8 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
 | `FAUCET_MAX_PER_HOUR` | `3` |
 | `FAUCET_AMOUNT_STROOPS` | `5000000000` (500 XLM) |
 
+> **Note:** `PORT` is no longer a required secret. `fly.toml` sets `PORT = '3001'` in `[env]` to match `internal_port = 3001`, and the Dockerfile exposes the same port, so the image and Fly proxy stay in sync without an out-of-band secret.
+
 ## Deployment Steps
 1. Populate a `.env` file (or Fly secrets) with **all required secrets** above.
 2. Verify secret presence with `fly secrets list`.
@@ -56,35 +58,49 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
    ```
 4. After deployment, confirm the app is healthy and that admin endpoints require the `ADMIN_API_KEY`.
 
-## Rotating `EMAIL_WALLET_ENC_KEY`
+## Fly Volume Ownership (`/app/data`)
 
-Custodial email wallet private keys are stored in `email_wallets.encrypted_private_key`. New blobs are written as `v1:<kid>:<base64>` (version byte + key id + AES‑256‑GCM `iv ‖ authTag ‖ ciphertext`), so the encryption key can be rotated without downtime. Legacy unprefixed blobs are still decrypted with `EMAIL_WALLET_ENC_KEY`.
+The runtime stage runs as the non-root `node` user (uid 1000) and SQLite opens `./data/markets.db` in WAL mode, which requires write access to the directory for `markets.db-wal` and `markets.db-shm`. Fly volumes are typically root-owned when first mounted, and an existing volume keeps the ownership from when the image previously ran as root.
 
-Rotation is a three‑phase procedure:
+### Verify ownership
 
-1. **Introduce the new key alongside the old one.** Generate a fresh 32‑byte hex key and a short key id (e.g. `k2`), then set:
-   ```bash
-   fly secrets set \
-     EMAIL_WALLET_ENC_KEYS="k1=<old-hex>,k2=<new-hex>" \
-     EMAIL_WALLET_ENC_KEY_ACTIVE="k2"
-   ```
-   Keep `EMAIL_WALLET_ENC_KEY=<old-hex>` set as well until every row has been re‑encrypted — it is what decrypts legacy unprefixed blobs. New writes immediately use `k2`; existing rows still decrypt via `k1`/legacy.
+On a fresh or existing Fly machine, check the ownership of the mounted volume:
 
-2. **Re‑encrypt existing rows.** Run the rotation script against the production database, first as a dry run and then for real:
-   ```bash
-   npx tsx scripts/rotate-email-wallet-key.ts --dry-run
-   npx tsx scripts/rotate-email-wallet-key.ts
-   ```
-   The script runs inside a single SQLite transaction: it decrypts each row with the key identified by its blob (or the legacy key), re‑encrypts it under `EMAIL_WALLET_ENC_KEY_ACTIVE`, decrypts the result again to verify, and only then commits. `--dry-run` performs the same decrypt/encrypt/verify pass and reports the rows that would change without writing anything. If any row fails to decrypt or verify, the transaction is rolled back and no rows are modified.
+```bash
+fly ssh console -C 'ls -ld /app/data'
+```
 
-3. **Retire the old key.** Once the script reports zero remaining rows under the old key id (and no legacy unprefixed blobs), remove the old key from the key ring and drop the legacy variable:
-   ```bash
-   fly secrets set \
-     EMAIL_WALLET_ENC_KEYS="k2=<new-hex>" \
-     EMAIL_WALLET_ENC_KEY_ACTIVE="k2"
-   fly secrets unset EMAIL_WALLET_ENC_KEY
-   ```
-   Verify the app still starts and that a custodial wallet login succeeds before considering the rotation complete.
+Expected output shows `node` (uid 1000) as the owner, e.g.:
+
+```
+drwxr-xr-x 2 node node 4096 ... /app/data
+```
+
+If the directory is owned by `root`, the app will fail on boot with `SQLITE_CANTOPEN`/`EACCES` (or, for an existing volume, as soon as SQLite creates a new WAL or SHM file).
+
+### Remediate a root-owned volume
+
+If `/app/data` is root-owned, fix ownership once from a Fly machine shell:
+
+```bash
+fly ssh console -C 'chown -R node:node /app/data'
+```
+
+Then restart the machine so the app boots as `node` with a writable data directory:
+
+```bash
+fly machine restart <machine-id>
+```
+
+### Confirm the app can write WAL/SHM files
+
+After remediation, verify the `node` user can create the database and its WAL/SHM sidecar files:
+
+```bash
+fly ssh console -C 'su node -c "touch /app/data/markets.db /app/data/markets.db-wal /app/data/markets.db-shm && ls -l /app/data"'
+```
+
+All three files should be created without permission errors and owned by `node`.
 
 Keep this runbook version‑controlled alongside the repository to ensure new contributors have a single source of truth for deployment configuration.
 
