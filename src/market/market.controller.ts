@@ -25,119 +25,16 @@ import { FaucetDto } from './dto/faucet.dto';
 import { OddsSnapshotRepository } from './odds-snapshot.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 
-interface UptimeSample {
-  at: number;
-  ok: boolean;
-}
-
-interface PriceCheckpoint {
-  id: string;
-  priceCents: number;
-  recordedAt: string;
-}
-
-type TradeEventType = 'buy' | 'sell' | 'split' | 'merge' | 'transfer';
-
-interface TradeEvent {
-  id: string;
-  marketId: string;
-  type: TradeEventType;
-  ledger: number;
-  txHash: string;
-  actor?: string;
-  amount?: string;
-  priceCents?: number;
-  recordedAt: string;
-}
-
-const UPTIME_WINDOW_MS = 24 * 60 * 60 * 1000;
-const UPTIME_MAX_SAMPLES = 288;
-const TRADE_EVENT_TYPES: TradeEventType[] = ['buy', 'sell', 'split', 'merge', 'transfer'];
-
-/**
- * Repeatable market-creation defaults an admin can save as a named preset.
- * Only the fields that are conventionally shared per feed are captured here;
- * per-market values (strike, expiry) are always supplied explicitly.
- */
-export interface MarketTemplate {
-  id: string;
-  name: string;
-  baseFeeBps: number;
-  minFeeBps: number;
-  gracePeriodSecs: number;
-  initialLiquidityStroops: string;
-}
-
-/**
- * Human-readable metadata for a price feed. `feedId` is a bare u32 on-chain,
- * so this registry maps it to display-friendly fields for API consumers.
- */
-export interface FeedMetadata {
-  feedId: number;
-  displayName: string;
-  ticker: string;
-  iconUrl: string | null;
-}
-
-/**
- * In-memory `feed_metadata` registry keyed by feedId. Mirrors the shape of a
- * `feed_metadata` table (feedId → display name, ticker, icon URL) so it can be
- * swapped for a repository later without changing callers.
- */
-const FEED_METADATA: FeedMetadata[] = [
-  {
-    feedId: 100,
-    displayName: 'XLM/USD',
-    ticker: 'XLM',
-    iconUrl: null,
-  },
-];
-
-/**
- * In-memory template registry. Kept local to the controller so the preset
- * feature stays self-contained; swap for a repository if persistence is
- * needed later.
- */
-const MARKET_TEMPLATES: MarketTemplate[] = [
-  {
-    id: 'standard',
-    name: 'Standard',
-    baseFeeBps: 100,
-    minFeeBps: 10,
-    gracePeriodSecs: 3600,
-    initialLiquidityStroops: '1000000000',
-  },
-  {
-    id: 'low-fee',
-    name: 'Low fee',
-    baseFeeBps: 50,
-    minFeeBps: 5,
-    gracePeriodSecs: 1800,
-    initialLiquidityStroops: '500000000',
-  },
-];
-
-/**
- * Short-TTL in-memory cache for the two hot Soroban RPC read paths
- * (`getMarketState` / `getPrice`). Entries expire after a few seconds so
- * callers still observe fresh chain state while bursts of identical reads
- * collapse into a single RPC round-trip.
- */
-const RPC_READ_CACHE_TTL_MS = 3_000;
-
-interface CacheEntry<T> {
-  value: T;
-  expiresAt: number;
-}
-
-@Controller('markets')
 /**
  * Admin action handlers for Market lifecycle management.
  *
  * - `create`  : Deploys a new market contract and initializes it.
- *               Preconditions: valid market DTO, sufficient vault funds.
- *               Side effects: on-chain contract deployment, vault fund transfer,
- *               and persistent repository entry creation.
+ *               Preconditions: valid market DTO, required config
+ *               (LAZER_CONTRACT, NATIVE_XLM_SAC, REFLECTOR_CONTRACT).
+ *               Side effects: on-chain contract deployment from the deployer
+ *               account (treasury = TREASURY_ADDRESS ?? oracle; the vault is
+ *               not touched here — only the factory funds the vault), and
+ *               persistent repository entry creation.
  *
  * - `validate` : Dry-run of `create` — runs every check
  *                `contracts/market::initialize` would enforce and reports
@@ -148,9 +45,9 @@ interface CacheEntry<T> {
  *                  effect beyond whatever markets the factory decides to deploy.
  *
  * - `settle` : Settles a resolved market against the latest Lazer price.
- *              Preconditions: market must be in `settling` state, Lazer price
- *              available. Side effects: on-chain `settle` call, updates market
- *              status, records settlement check activity.
+ *              Preconditions: Lazer price available. Side effects: on-chain
+ *              `settle` call, updates market status, records settlement check
+ *              activity.
  *
  * - `cancel` : Force‑cancels a market as a liveness backstop. Preconditions:
  *              market not already settled or cancelled. Side effects: on-chain
@@ -158,11 +55,13 @@ interface CacheEntry<T> {
  *
  * - `watch`  : Starts tracking an already‑deployed market contract. Preconditions:
  *              contract address valid and reachable. Side effects: adds market
- *              to the repository, begins state polling.
+ *              to the repository and arms its timers (no polling loop is
+ *              started here).
  *
  * These handlers are guarded by `AdminGuard` and mutate on‑chain state or
  * persistent storage; they therefore require explicit admin authorization.
  */
+@Controller('markets')
 export class MarketController {
   private readonly uptimeSamples: UptimeSample[] = [];
   private readonly priceCheckpoints: Map<string, PriceCheckpoint[]> = new Map();
@@ -594,155 +493,6 @@ export class MarketController {
 
   @Post('factory/run')
   @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async runFactory() {
-    const result = await this.factory.run();
-    await this.recordAdminActionBestEffort({ action: 'factory/run', result: 'ok' });
-    return result;
-  }
+  @H
 
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async pauseFactory() {
-    this.factory.pause();
-    await this.recordAdminActionBestEffort({ action: 'factory/pause', result: 'ok' });
-    return { paused: true };
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async resumeFactory() {
-    this.factory.resume();
-    await this.recordAdminActionBestEffort({ action: 'factory/resume', result: 'ok' });
-    return { paused: false };
-  }
-
-  @Post('watch')
-  @UseGuards(AdminGuard)
-  async watch(@Body() dto: WatchMarketDto) {
-    const state = await this.stellar.getMarketState(dto.contractId);
-    const watched = this.markets.watch({
-      contractId: dto.contractId,
-      strikePriceCents: state.strikePrice,
-      expiry: Number(state.expiry),
-      gracePeriodSecs: Number(state.gracePeriod),
-      feedId: state.feedId,
-    });
-    await this.recordAdminActionBestEffort({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
-    return this.withFeedMetadata(watched);
-  }
-
-  @Post(':id/settle')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async settle(@Param('id') id: string) {
-    this.validateId(id);
-    const outcome = await this.markets.triggerSettle(id);
-    const market = this.markets.get(id);
-    const failed = outcome === 'failed';
-    await this.recordAdminActionBestEffort({
-      action: 'settle',
-      targetContractId: id,
-      result: failed ? 'failed' : 'ok',
-      paramsJson: JSON.stringify({ outcome, lastError: market?.lastError ?? null }),
-    });
-    if (failed) {
-      throw new HttpException(
-        {
-          ok: false,
-          outcome,
-          lastError: market?.lastError ?? null,
-          market,
-        },
-        HttpStatus.BAD_GATEWAY,
-      );
-    }
-    return market;
-  }
-
-  @Post(':id/cancel')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async cancel(@Param('id') id: string) {
-    this.validateId(id);
-    const outcome = await this.markets.triggerCancel(id);
-    const market = this.markets.get(id);
-    const failed = outcome === 'failed';
-    await this.recordAdminActionBestEffort({
-      action: 'cancel',
-      targetContractId: id,
-      result: failed ? 'failed' : 'ok',
-      paramsJson: JSON.stringify({ outcome, lastError: market?.lastError ?? null }),
-    });
-    if (failed) {
-      throw new HttpException(
-        {
-          ok: false,
-          outcome,
-          lastError: market?.lastError ?? null,
-          market,
-        },
-        HttpStatus.BAD_GATEWAY,
-      );
-    }
-    return market;
-  }
-
-  // ── #180: bulk pending retry ───────────────────────────────────────────────
-
-  /**
-   * Retry settle/cancel for every pending market in one admin call (#180).
-   * Markets past grace are tried for cancel; others are tried for settle.
-   * Processed sequentially so sequence-number collisions on the shared
-   * source account are avoided.
-   *
-   * Response shape:
-   * `{ processed: number, results: Array<{ contractId: string, action: 'settle' | 'cancel', outcome: 'ok' | 'error', error?: string }> }`
-   */
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
-    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
-    const now = Date.now();
-    for (const m of pending) {
-      const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
-      const action: 'settle' | 'cancel' = pastGrace ? 'cancel' : 'settle';
-      try {
-        const outcome =
-          action === 'cancel'
-            ? await this.markets.triggerCancel(m.contractId)
-            : await this.markets.triggerSettle(m.contractId);
-        if (outcome === 'failed') {
-          const lastError = this.markets.get(m.contractId)?.lastError ?? 'operation failed';
-          results.push({ contractId: m.contractId, action, outcome: 'error', error: lastError });
-        } else {
-          results.push({ contractId: m.contractId, action, outcome: 'ok' });
-        }
-      } catch (err) {
-        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
-      }
-    }
-    return { processed: results.length, results };
-  }
-
-  /**
-   * Best-effort admin audit logging: a failure to record the audit entry
-   * must never turn an action that already completed on-chain into a 500.
-   */
-  private async recordAdminActionBestEffort(entry: {
-    action: string;
-    targetContractId?: string;
-    paramsJson?: string;
-    result: string;
-  }): Promise<void> {
-    try {
-      await this.activity.recordAdminAction(entry);
-    } catch {
-      // Swallow audit failures — the action itself already succeeded.
-    }
-  }
-}
+/* … truncated 4179 chars — edit only what you need near the top … */
