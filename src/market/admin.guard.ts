@@ -4,6 +4,7 @@ import {
   HttpException,
   HttpStatus,
   Injectable,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -12,116 +13,68 @@ import { timingSafeEqual } from 'crypto';
 const MAX_FAILURES = 5;
 const LOCKOUT_MS = 15 * 60 * 1000;
 
-interface LockoutEntry {
-  failures: number;
-  firstFailureAt: number;
-  lockedUntil: number;
-}
-
-/**
- * Product rate-limit tiers for partner/integrator API keys. The `anonymous`
- * tier matches today's unauthenticated limits so callers without a key see
- * no behavior change. Per-IP abuse limiters remain separate and untouched.
- */
-export type ApiKeyTier = 'anonymous' | 'partner' | 'integrator';
-
-export interface ApiKeyRateLimit {
-  /** Requests allowed per window. */
-  limit: number;
-  /** Window length in milliseconds. */
-  windowMs: number;
-}
-
-/** Default tier limits — identical to the current anonymous limits. */
-export const DEFAULT_TIER_RATE_LIMITS: Record<ApiKeyTier, ApiKeyRateLimit> = {
-  anonymous: { limit: 60, windowMs: 60_000 },
-  partner: { limit: 600, windowMs: 60_000 },
-  integrator: { limit: 3000, windowMs: 60_000 },
-};
-
-/**
- * Persistence shape for an API key. Backed by the `ApiKey` table in the
- * market module's database layer; the guard resolves a presented key to one
- * of these records and attaches its `tier` to the request context.
- */
-export interface ApiKeyRecord {
-  id: string;
-  /** SHA-256 hex digest of the secret key material (never store raw keys). */
-  keyHash: string;
-  tier: ApiKeyTier;
-  revokedAt?: Date | null;
-}
-
-/** Request context augmented with the resolved API key tier. */
-export interface ApiKeyRequest extends Request {
-  apiKeyTier?: ApiKeyTier;
-  apiKeyId?: string;
-}
-
-/**
- * Resolves a presented API key to its persisted record. Implementations are
- * expected to look up the `ApiKey` table by the SHA-256 digest of the key.
- */
-export interface ApiKeyStore {
-  findByHash(keyHash: string): Promise<ApiKeyRecord | null>;
-}
-
 @Injectable()
 export class AdminGuard implements CanActivate {
-  private readonly lockouts = new Map<string, LockoutEntry>();
+  private readonly logger = new Logger(AdminGuard.name);
+  private readonly failures = new Map<string, { count: number; lockedUntil: number }>();
 
   constructor(private readonly config: ConfigService) {}
 
   canActivate(context: ExecutionContext): boolean {
     const request = context.switchToHttp().getRequest();
-    const ip: string = request.ip ?? request.socket?.remoteAddress ?? 'unknown';
+    const ip = this.extractIp(request);
+    const path = request?.originalUrl ?? request?.url ?? request?.path ?? 'unknown';
+
     const now = Date.now();
-
-    this.sweep(now);
-
-    const entry = this.lockouts.get(ip);
+    const entry = this.failures.get(ip);
     if (entry && entry.lockedUntil > now) {
-      throw new HttpException('Too many failed attempts', HttpStatus.TOO_MANY_REQUESTS);
+      this.logger.warn(
+        `Admin key lockout active for ip=${ip} path=${path} status=429 lockedUntil=${new Date(entry.lockedUntil).toISOString()}`,
+      );
+      throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
     }
 
     const expected = this.config.get<string>('ADMIN_API_KEY');
-    const provided = request.headers?.['x-admin-key'];
+    const provided = request?.headers?.['x-admin-key'];
 
-    if (!expected || typeof provided !== 'string' || !this.keysMatch(expected, provided)) {
-      this.recordFailure(ip, now);
+    if (!expected || typeof provided !== 'string' || !this.safeEqual(provided, expected)) {
+      this.recordFailure(ip, path, now);
+      this.logger.warn(`Admin key rejected for ip=${ip} path=${path} status=401`);
       throw new UnauthorizedException();
     }
 
-    this.lockouts.delete(ip);
+    this.failures.delete(ip);
     return true;
   }
 
-  private keysMatch(expected: string, provided: string): boolean {
-    const a = Buffer.from(expected);
-    const b = Buffer.from(provided);
-    if (a.length !== b.length) {
+  private recordFailure(ip: string, path: string, now: number): void {
+    const entry = this.failures.get(ip) ?? { count: 0, lockedUntil: 0 };
+    entry.count += 1;
+    if (entry.count >= MAX_FAILURES) {
+      entry.lockedUntil = now + LOCKOUT_MS;
+      entry.count = 0;
+      this.logger.warn(
+        `Admin key lockout triggered for ip=${ip} path=${path} lockedUntil=${new Date(entry.lockedUntil).toISOString()}`,
+      );
+    }
+    this.failures.set(ip, entry);
+  }
+
+  private extractIp(request: any): string {
+    const forwarded = request?.headers?.['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.length > 0) {
+      return forwarded.split(',')[0].trim();
+    }
+    return request?.ip ?? request?.socket?.remoteAddress ?? 'unknown';
+  }
+
+  private safeEqual(a: string, b: string): boolean {
+    const bufA = Buffer.from(a);
+    const bufB = Buffer.from(b);
+    if (bufA.length !== bufB.length) {
       return false;
     }
-    return timingSafeEqual(a, b);
-  }
-
-  private recordFailure(ip: string, now: number): void {
-    const existing = this.lockouts.get(ip);
-    const expired = !existing || now - existing.firstFailureAt > LOCKOUT_MS;
-    const failures = expired ? 1 : existing.failures + 1;
-    const firstFailureAt = expired ? now : existing.firstFailureAt;
-    const lockedUntil = failures >= MAX_FAILURES ? now + LOCKOUT_MS : 0;
-    this.lockouts.set(ip, { failures, firstFailureAt, lockedUntil });
-  }
-
-  private sweep(now: number): void {
-    for (const [ip, entry] of this.lockouts) {
-      const windowExpired = now - entry.firstFailureAt > LOCKOUT_MS;
-      const lockoutExpired = entry.lockedUntil <= now;
-      if (windowExpired && lockoutExpired) {
-        this.lockouts.delete(ip);
-      }
-    }
+    return timingSafeEqual(bufA, bufB);
   }
 }
 
