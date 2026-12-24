@@ -235,90 +235,48 @@ export class AdminController {
       failedRedemptions: this.activity.getFailedVaultRedemptions(),
     };
 
-    if (format === 'csv') {
-      const lines = ['field,value'];
-      lines.push(`configured,${csvEscape(String(report.configured))}`);
-      lines.push(`vaultContract,${csvEscape(report.vaultContract)}`);
-      lines.push(`balanceStroops,${csvEscape(report.balanceStroops)}`);
-      lines.push(`totalDepositedStroops,${csvEscape(report.totalDepositedStroops)}`);
-      lines.push(`recentWithdrawals,${csvEscape(String(report.recentWithdrawals.length))}`);
-      lines.push(`failedRedemptions,${csvEscape(String(report.failedRedemptions.length))}`);
-      if (res) {
-        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-        res.setHeader('Content-Disposition', 'attachment; filename="treasury.csv"');
-      }
-      return lines.join('\n');
+  /** Manually retries a vault redemption (redeem_from_market) that failed automatically on a market's 'finalized' event. */
+  @Get('treasury/retry-redeem')
+  async retryRedeem(@Query('marketContractId') marketContractId: string) {
+    const vaultContract = this.config.get<string>('vaultContract');
+    if (!vaultContract) {
+      return { ok: false as const, error: 'VAULT_CONTRACT not configured' };
+    }
+    try {
+      const balanceBefore = await this.stellar.vaultBalance(vaultContract);
+      const txHash = await this.stellar.vaultRedeemFromMarket(vaultContract, marketContractId);
+      const balanceAfter = await this.stellar.vaultBalance(vaultContract);
+      const amountStroops = (balanceAfter - balanceBefore).toString();
+      this.activity.recordVaultFlow({
+        vaultContractId: vaultContract,
+        amountStroops,
+        marketContractId,
+        txHash,
+        direction: 'in',
+        status: 'ok',
+      });
+      return { ok: true as const, txHash };
+    } catch (err) {
+      const message = (err as Error).message;
+      this.activity.recordVaultFlow({
+        vaultContractId: vaultContract,
+        amountStroops: '0',
+        marketContractId,
+        txHash: undefined,
+        direction: 'in',
+        status: 'failed',
+        error: message,
+      });
+      return { ok: false as const, error: message };
     }
 
     return report;
   }
 
   @Get('wallets')
-  wallets(
-    @Query('limit') limit?: string,
-    @Query('format') format?: string,
-    @Res({ passthrough: true }) res?: any,
-  ) {
-    const rows = this.emailWallets.listRecent(parseLimit(limit));
-    const report = rows.map((row) => ({
-      id: row.id,
-      email: maskEmail(row.email),
-      createdAt: row.created_at,
-    }));
+  wallets() {
+    const passkeyAddresses = this.activity.getDistinctWalletAddresses();
+    const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
+      // Mask the emai
 
-    if (format === 'csv') {
-      const lines = ['id,email,createdAt'];
-      for (const entry of report) {
-        lines.push(`${csvEscape(String(entry.id))},${csvEscape(entry.email)},${csvEscape(String(entry.createdAt))}`);
-      }
-      if (res) {
-        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-        res.setHeader('Content-Disposition', 'attachment; filename="wallets.csv"');
-      }
-      return lines.join('\n');
-    }
-
-    return report;
-  }
-
-  @Get('network')
-  async network(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
-    const report = await this.buildNetworkReport();
-
-    if (format === 'csv') {
-      const lines = ['field,value'];
-      lines.push(`network,${csvEscape(report.network)}`);
-      lines.push(`latestLedger,${csvEscape(String(report.latestLedger))}`);
-      lines.push(`oracleBalanceStroops,${csvEscape(report.oracleBalanceStroops ?? '')}`);
-      lines.push(`oracleLowBalance,${csvEscape(String(report.oracleLowBalance))}`);
-      if (res) {
-        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-        res.setHeader('Content-Disposition', 'attachment; filename="network.csv"');
-      }
-      return lines.join('\n');
-    }
-
-    return report;
-  }
-
-  private async buildNetworkReport() {
-    const network = this.config.get<string>('stellarNetwork') ?? 'unknown';
-    const latestLedger = await this.stellar.latestLedger();
-    const oracleBalanceStroops = await this.oracle.getBalanceStroops();
-    const minBalance = this.config.get<string>('oracleMinBalanceStroops');
-    const threshold = minBalance ? BigInt(minBalance) : DEFAULT_ORACLE_MIN_BALANCE_STROOPS;
-    const oracleLowBalance = oracleBalanceStroops !== null && oracleBalanceStroops < threshold;
-
-    return {
-      network,
-      latestLedger,
-      oracleBalanceStroops: oracleBalanceStroops !== null ? oracleBalanceStroops.toString() : null,
-      oracleLowBalance,
-    };
-  }
-}
-
-function parseLimit(raw: string | undefined): number {
-  const n = Number(raw);
-  return Number.isInteger(n) && n > 0 && n <= 500 ? n : DEFAULT_LIST_LIMIT;
-}
+/* … truncated 4199 chars — edit only what you need near the top … */
