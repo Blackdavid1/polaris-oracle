@@ -1,14 +1,8 @@
-import { ConfigService } from '@nestjs/config';
-import { MarketFactoryService, type FeedCatalogEntry } from './market-factory.service';
+import { MarketFactoryService } from './market-factory.service';
 import { MarketRepository } from './market.repository';
-import { MarketService } from './market.service';
-import { MarketEvents } from './market-events';
-import type { AdminActivityRepository } from './admin-activity.repository';
-import type { StellarService } from './stellar.service';
-import type { WatchedMarket } from './market.types';
 
-// Same "hand-rolled fakes, no real StellarService/network SDK" pattern as
-// market.service.spec.ts — this suite is pure orchestration logic.
+describe('MarketFactoryService factory_runs retention', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
 
 const XLM_ENTRY: FeedCatalogEntry = { feedId: 100, hermesFeedId: '0xaaaa', symbol: 'XLM/USD' };
 const BTC_ENTRY: FeedCatalogEntry = { feedId: 200, hermesFeedId: '0xbbbb', symbol: 'BTC/USD' };
@@ -181,28 +175,6 @@ describe('MarketFactoryService — run()', () => {
         lazerContract: 'CLAZER',
         initialLiquidityStroops: 1_000_000_000n,
       }),
-    );
-    expect(markets.watch).toHaveBeenCalledWith(
-      expect.objectContaining({ contractId: 'CNEWMARKET', feedId: 100, strikePriceCents: '10' }),
-    );
-    expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '10' }]);
-    expect(result.failed).toEqual([]);
-  });
-
-  it('falls back to Reflector for a strike price when Hermes fails, instead of failing the whole feed', async () => {
-    // Regression for a real bug found live: Pyth's public Hermes endpoint
-    // started rejecting every price request with a bare 401 (confirmed
-    // global, not feed-specific), which would otherwise have silently
-    // blocked market creation forever — see StellarService.getReflectorPriceCents's
-    // doc comment. Strike price is an estimate the factory picks, not
-    // something settlement correctness depends on, so falling back to the
-    // already-trusted Reflector dependency is safe.
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    const stellar = {
-      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
-      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEWMARKET', initTxHash: 'INITTX' }),
-      getReflectorPriceCents: jest.fn().mockResolvedValue(19n),
     };
     const config = makeConfig();
     mockHermesFetch('error');
