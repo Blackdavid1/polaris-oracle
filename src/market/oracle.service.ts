@@ -43,6 +43,7 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
   private client: PythLazerClient | undefined;
   private nextSubscriptionId = 1;
   private available = false;
+  private configured = false;
   private lastStateChangeAt: Date | undefined;
   private lastUpdateReceivedAt: Date | undefined;
   private destroyed = false;
@@ -63,7 +64,7 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
     lastUpdateReceivedAt: string | null;
   } {
     return {
-      configured: this.client !== undefined || !this.isAvailable,
+      configured: this.configured,
       available: this.available,
       lastStateChangeAt: this.lastStateChangeAt?.toISOString() ?? null,
       lastUpdateReceivedAt: this.lastUpdateReceivedAt?.toISOString() ?? null,
@@ -77,6 +78,7 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit(): Promise<void> {
     const token = this.config.get<string>('pythLazerToken');
+    this.configured = !!token;
     if (!token) {
       this.logger.warn('PYTH_LAZER_TOKEN not set — settlement will use settle_via_reflector (Reflector-only, no Lazer payload) instead');
       return;
