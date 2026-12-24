@@ -1,5 +1,6 @@
-import { Controller, Get, Logger, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Logger, Post, Query, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { StrKey } from '@stellar/stellar-sdk';
 import { AdminGuard } from './admin.guard';
 import { MarketRepository } from './market.repository';
 import { MarketFactoryService } from './market-factory.service';
@@ -236,10 +237,20 @@ export class AdminController {
     };
 
   /** Manually retries a vault redemption (redeem_from_market) that failed automatically on a market's 'finalized' event. */
-  @Get('treasury/retry-redeem')
-  async retryRedeem(@Query('marketContractId') marketContractId: string) {
+  @Post('treasury/retry-redeem')
+  async retryRedeem(@Body() body: { marketContractId?: string }) {
+    const marketContractId = body?.marketContractId;
+    if (!marketContractId || !StrKey.isValidContract(marketContractId)) {
+      throw new BadRequestException('marketContractId must be a valid contract StrKey');
+    }
     const vaultContract = this.config.get<string>('vaultContract');
     if (!vaultContract) {
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'error',
+        detail: 'VAULT_CONTRACT not configured',
+      });
       return { ok: false as const, error: 'VAULT_CONTRACT not configured' };
     }
     try {
@@ -255,6 +266,12 @@ export class AdminController {
         direction: 'in',
         status: 'ok',
       });
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'ok',
+        detail: txHash,
+      });
       return { ok: true as const, txHash };
     } catch (err) {
       const message = (err as Error).message;
@@ -267,16 +284,48 @@ export class AdminController {
         status: 'failed',
         error: message,
       });
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'error',
+        detail: message,
+      });
       return { ok: false as const, error: message };
     }
 
     return report;
   }
 
+  /**
+   * Paginated wallet listing (issue #317). Both lists are bounded by
+   * `limit` (capped via `parseLimit`) and accept a `before` created_at
+   * cursor so the dashboard can page through without loading every row.
+   */
   @Get('wallets')
-  wallets() {
-    const passkeyAddresses = this.activity.getDistinctWalletAddresses();
-    const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the emai
+  wallets(@Query('limit') limit?: string, @Query('before') before?: string) {
+    const parsedLimit = parseLimit(limit);
+    const cursor = before && before.trim() ? before.trim() : undefined;
+    const distinctAddresses = this.activity.getDistinctWalletAddresses(parsedLimit, cursor);
+    const emailWallets = this.emailWallets.getWalletSummaries(parsedLimit, cursor);
+    return {
+      distinctAddresses,
+      emailWallets: emailWallets.map((w) => ({
+        email: maskEmail(w.email),
+        address: w.address,
+        createdAt: w.created_at,
+      })),
+      limit: parsedLimit,
+      before: cursor ?? null,
+    };
+  }
 
-/* … truncated 4199 chars — edit only what you need near the top … */
+  /**
+   * Parses a `limit` query param, clamping to `[1, DEFAULT_LIST_LIMIT]`.
+   * Non-numeric or missing values fall back to the default.
+   */
+  private static parseLimit(limit?: string): number {
+    const n = Number(limit);
+    if (!Number.isFinite(n) || n <= 0) return DEFAULT_LIST_LIMIT;
+    return Math.min(Math.floor(n), DEFAULT_LIST_LIMIT);
+  }
+}
