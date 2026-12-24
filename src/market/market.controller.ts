@@ -25,6 +25,9 @@ import { FaucetDto } from './dto/faucet.dto';
 import { OddsSnapshotRepository } from './odds-snapshot.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 
+const TRACKED_STATUSES = ['watching', 'pending', 'settled', 'cancelled'] as const;
+
+@Controller('markets')
 /**
  * Admin action handlers for Market lifecycle management.
  *
@@ -212,12 +215,32 @@ export class MarketController {
 
     // New paginated + filtered path.
     if (statusParam !== undefined || limitParam !== undefined || before !== undefined) {
-      const status = statusParam ? statusParam.split(',').map((s) => s.trim()) : undefined;
+      let status: string[] | undefined;
+      if (statusParam !== undefined) {
+        status = statusParam.split(',').map((s) => s.trim());
+        for (const s of status) {
+          if (!(TRACKED_STATUSES as readonly string[]).includes(s)) {
+            throw new BadRequestException(
+              `status must be one of: ${TRACKED_STATUSES.join(', ')}`,
+            );
+          }
+        }
+      }
       const limit = limitParam !== undefined ? Number(limitParam) : 50;
       if (Number.isNaN(limit) || limit < 1 || limit > 500) {
         throw new BadRequestException('limit must be a number between 1 and 500');
       }
-      return this.markets.listPaginated({ status, limit, before }).map((m) => this.withFeedMetadata(m));
+      let beforeCursor: number | undefined;
+      if (before !== undefined) {
+        if (!/^\d+$/.test(before)) {
+          throw new BadRequestException('before must be a positive integer');
+        }
+        beforeCursor = Number(before);
+        if (!Number.isSafeInteger(beforeCursor) || beforeCursor < 1) {
+          throw new BadRequestException('before must be a positive integer');
+        }
+      }
+      return this.markets.listPaginated({ status, limit, before: beforeCursor });
     }
 
     return this.markets.list().map((m) => this.withFeedMetadata(m));
@@ -494,5 +517,3 @@ export class MarketController {
   @Post('factory/run')
   @UseGuards(AdminGuard)
   @H
-
-/* … truncated 4179 chars — edit only what you need near the top … */

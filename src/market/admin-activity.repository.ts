@@ -233,59 +233,89 @@ export class AdminActivityRepository {
       });
   }
 
-  /**
-   * Distinct wallet addresses seen in `wallet_actions`, newest activity first,
-   * bounded by `limit` and optionally paged with a `before` created_at cursor.
-   */
-  getDistinctWalletAddresses(limit: number, before?: number): string[] {
-    const rows = before !== undefined
-      ? this.db
-          .prepare(
-            `SELECT wallet_address, MAX(created_at) AS last_seen
-             FROM wallet_actions
-             WHERE created_at < ?
-             GROUP BY wallet_address
-             ORDER BY last_seen DESC
-             LIMIT ?`,
-          )
-          .all(before, limit)
-      : this.db
-          .prepare(
-            `SELECT wallet_address, MAX(created_at) AS last_seen
-             FROM wallet_actions
-             GROUP BY wallet_address
-             ORDER BY last_seen DESC
-             LIMIT ?`,
-          )
-          .all(limit);
-    return (rows as Array<{ wallet_address: string }>).map((r) => r.wallet_address);
+  /** Only `buy`/`sell` actually pay a fee (see `apply_fee` in the market contract) — callers must filter, this isn't done implicitly by the table. */
+  getWalletActionsByFunction(functions: WalletActionFunction[]): WalletActionRow[] {
+    const placeholders = functions.map(() => '?').join(',');
+    return this.db
+      .prepare(`SELECT * FROM wallet_actions WHERE function IN (${placeholders}) ORDER BY created_at DESC`)
+      .all(...functions) as WalletActionRow[];
   }
 
-  /**
-   * Email wallets for the admin dashboard, newest first, bounded by `limit`
-   * and optionally paged with a `before` created_at cursor. Selects only the
-   * non-sensitive columns so `encrypted_private_key`/`public_key_hex` never
-   * leave SQLite on this path.
-   */
-  getEmailWallets(limit: number, before?: number): Array<{ email: string; address: string; created_at: number }> {
-    const rows = before !== undefined
-      ? this.db
-          .prepare(
-            `SELECT email, address, created_at
-             FROM email_wallets
-             WHERE created_at < ?
-             ORDER BY created_at DESC
-             LIMIT ?`,
-          )
-          .all(before, limit)
-      : this.db
-          .prepare(
-            `SELECT email, address, created_at
-             FROM email_wallets
-             ORDER BY created_at DESC
-             LIMIT ?`,
-          )
-          .all(limit);
-    return rows as Array<{ email: string; address: string; created_at: number }>;
+  getRecentWalletActions(limit: number): WalletActionRow[] {
+    return this.db.prepare(`SELECT * FROM wallet_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as WalletActionRow[];
+  }
+
+  getRecentVaultFlows(limit: number): VaultFlowRow[] {
+    return this.db.prepare(`SELECT * FROM vault_flows ORDER BY created_at DESC LIMIT ?`).all(limit) as VaultFlowRow[];
+  }
+
+  getRecentSettlementChecks(limit: number): SettlementCheckRow[] {
+    return this.db
+      .prepare(`SELECT * FROM settlement_checks ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as SettlementCheckRow[];
+  }
+
+  recordSettlementAttempt(attempt: {
+    marketContractId: string;
+    path: string;
+    attempt: number;
+    outcome: string;
+    error?: string;
+    txHash?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO settlement_attempts (market_contract_id, path, attempt, outcome, error, tx_hash, created_at)
+         VALUES (@marketContractId, @path, @attempt, @outcome, @error, @txHash, @createdAt)`,
+      )
+      .run({
+        ...attempt,
+        error: attempt.error ?? null,
+        txHash: attempt.txHash ?? null,
+        createdAt: Date.now(),
+      });
+  }
+
+  getRecentSettlementAttempts(limit: number): SettlementAttemptRow[] {
+    return this.db
+      .prepare(`SELECT * FROM settlement_attempts ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as SettlementAttemptRow[];
+  }
+
+  recordAdminAction(action: {
+    action: string;
+    targetContractId?: string;
+    paramsJson?: string;
+    result?: string;
+    ip?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO admin_actions (action, target_contract_id, params_json, result, ip, created_at)
+         VALUES (@action, @targetContractId, @paramsJson, @result, @ip, @createdAt)`,
+      )
+      .run({
+        action: action.action,
+        targetContractId: action.targetContractId ?? null,
+        paramsJson: action.paramsJson ?? null,
+        result: action.result ?? null,
+        ip: action.ip ?? null,
+        createdAt: Date.now(),
+      });
+  }
+
+  getRecentAdminActions(limit: number): AdminActionRow[] {
+    return this.db.prepare(`SELECT * FROM admin_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as AdminActionRow[];
+  }
+
+  getFlag(key: string): string | null {
+    const row = this.db.prepare(`SELECT value FROM kv_flags WHERE key = ?`).get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setFlag(key: string, value: string): void {
+    this.db
+      .prepare(`INSERT INTO kv_flags (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(key, value);
   }
 }

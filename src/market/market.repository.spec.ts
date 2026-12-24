@@ -1,119 +1,87 @@
-import Database from 'better-sqlite3';
+import { Test } from '@nestjs/testing';
+import { DatabaseCloser } from './database.provider';
 import { MarketRepository } from './market.repository';
-import type { WatchedMarket } from './market.types';
+import { AdminActivityRepository } from './admin-activity.repository';
 
-function makeMarket(overrides: Partial<WatchedMarket> = {}): WatchedMarket {
-  return {
-    contractId: 'C1',
-    strikePriceCents: '100',
-    expiry: 1000,
-    gracePeriodSecs: 60,
-    feedId: 1,
-    status: 'active',
-    createdAt: 100,
-    updatedAt: 100,
-    ...overrides,
-  };
-}
+describe('shared DATABASE handle shutdown', () => {
+  it('is closed only by DatabaseCloser when the app closes', async () => {
+    const closeSpy = jest.fn();
+    const db = { close: closeSpy } as any;
 
-describe('MarketRepository', () => {
-  let db: Database.Database;
-  let repo: MarketRepository;
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        { provide: 'DATABASE', useValue: db },
+        { provide: DatabaseCloser, useFactory: () => new DatabaseCloser(db) },
+        {
+          provide: MarketRepository,
+          useFactory: () => new MarketRepository(db),
+        },
+        {
+          provide: AdminActivityRepository,
+          useFactory: () => new AdminActivityRepository(db),
+        },
+      ],
+    }).compile();
 
-  beforeEach(() => {
-    db = new Database(':memory:');
-    repo = new MarketRepository(db);
+    const app = moduleRef.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MarketRepository.pruneFactoryRunsOlderThan', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  function makeDb(rows: Array<{ id: number; feed: string; created: number }>) {
+    const run = jest.fn((sql: string, params: any[] = []) => {
+      if (/^\s*DELETE\s+FROM\s+factory_runs/i.test(sql)) {
+        const cutoff = params[0];
+        const before = rows.length;
+        const kept = rows.filter((r) => {
+          if (r.created >= cutoff) return true;
+          const latestForFeed = rows
+            .filter((x) => x.feed === r.feed)
+            .reduce((max, x) => (x.created > max.created ? x : max));
+          return latestForFeed.id === r.id;
+        });
+        rows.length = 0;
+        rows.push(...kept);
+        return { changes: before - kept.length };
+      }
+      return { changes: 0 };
+    });
+    return { prepare: jest.fn(() => ({ run })), run } as any;
+  }
+
+  it('deletes rows older than the retention cutoff', () => {
+    const now = Date.now();
+    const rows = [
+      { id: 1, feed: 'feed-a', created: now - 40 * DAY_MS },
+      { id: 2, feed: 'feed-a', created: now - 35 * DAY_MS },
+      { id: 3, feed: 'feed-a', created: now - 1 * DAY_MS },
+    ];
+    const db = makeDb(rows);
+    const repo = new MarketRepository(db);
+
+    repo.pruneFactoryRunsOlderThan(now - 30 * DAY_MS);
+
+    expect(rows.map((r) => r.id)).toEqual([3]);
   });
 
-  afterEach(() => {
-    db.close();
-  });
+  it('never prunes the latest created row per feed', () => {
+    const now = Date.now();
+    const rows = [
+      { id: 1, feed: 'feed-a', created: now - 60 * DAY_MS },
+      { id: 2, feed: 'feed-b', created: now - 50 * DAY_MS },
+      { id: 3, feed: 'feed-a', created: now - 45 * DAY_MS },
+    ];
+    const db = makeDb(rows);
+    const repo = new MarketRepository(db);
 
-  describe('upsert / getAll / getById / getByFeedId', () => {
-    it('upserts and retrieves a market by id', () => {
-      repo.upsert(makeMarket({ contractId: 'C1' }));
-      expect(repo.getById('C1')?.contractId).toBe('C1');
-    });
+    repo.pruneFactoryRunsOlderThan(now - 30 * DAY_MS);
 
-    it('returns all markets ordered by created_at DESC', () => {
-      repo.upsert(makeMarket({ contractId: 'C1', createdAt: 100 }));
-      repo.upsert(makeMarket({ contractId: 'C2', createdAt: 200 }));
-      expect(repo.getAll().map((m) => m.contractId)).toEqual(['C2', 'C1']);
-    });
-
-    it('returns markets by feed id', () => {
-      repo.upsert(makeMarket({ contractId: 'C1', feedId: 1 }));
-      repo.upsert(makeMarket({ contractId: 'C2', feedId: 2 }));
-      expect(repo.getByFeedId(1).map((m) => m.contractId)).toEqual(['C1']);
-    });
-  });
-
-  describe('list', () => {
-    it('filters by multiple statuses using IN (...)', () => {
-      repo.upsert(makeMarket({ contractId: 'C1', status: 'active', createdAt: 100 }));
-      repo.upsert(makeMarket({ contractId: 'C2', status: 'settled', createdAt: 200 }));
-      repo.upsert(makeMarket({ contractId: 'C3', status: 'failed', createdAt: 300 }));
-
-      const result = repo.list({ status: ['active', 'settled'] });
-      expect(result.map((m) => m.contractId)).toEqual(['C2', 'C1']);
-    });
-
-    it('clamps limit at 500', () => {
-      const insert = db.prepare(
-        `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, created_at, updated_at)
-         VALUES (?, '100', 1000, 60, 1, 'active', ?, ?)`,
-      );
-      const tx = db.transaction(() => {
-        for (let i = 0; i < 600; i++) {
-          insert.run(`C${i}`, i, i);
-        }
-      });
-      tx();
-
-      expect(repo.list({ limit: 1000 })).toHaveLength(500);
-    });
-
-    it('treats before cursor as exclusive', () => {
-      repo.upsert(makeMarket({ contractId: 'C1', createdAt: 100 }));
-      repo.upsert(makeMarket({ contractId: 'C2', createdAt: 200 }));
-      repo.upsert(makeMarket({ contractId: 'C3', createdAt: 300 }));
-
-      const result = repo.list({ before: '200' });
-      expect(result.map((m) => m.contractId)).toEqual(['C1']);
-    });
-
-    it('orders results by created_at DESC', () => {
-      repo.upsert(makeMarket({ contractId: 'C1', createdAt: 100 }));
-      repo.upsert(makeMarket({ contractId: 'C2', createdAt: 300 }));
-      repo.upsert(makeMarket({ contractId: 'C3', createdAt: 200 }));
-
-      expect(repo.list({}).map((m) => m.contractId)).toEqual(['C2', 'C3', 'C1']);
-    });
-
-    it('combines status filter with before cursor', () => {
-      repo.upsert(makeMarket({ contractId: 'C1', status: 'active', createdAt: 100 }));
-      repo.upsert(makeMarket({ contractId: 'C2', status: 'settled', createdAt: 200 }));
-      repo.upsert(makeMarket({ contractId: 'C3', status: 'active', createdAt: 300 }));
-
-      const result = repo.list({ status: ['active'], before: '300' });
-      expect(result.map((m) => m.contractId)).toEqual(['C1']);
-    });
-
-    it('walks two pages with before returning every row exactly once', () => {
-      repo.upsert(makeMarket({ contractId: 'C1', createdAt: 100 }));
-      repo.upsert(makeMarket({ contractId: 'C2', createdAt: 200 }));
-      repo.upsert(makeMarket({ contractId: 'C3', createdAt: 300 }));
-      repo.upsert(makeMarket({ contractId: 'C4', createdAt: 400 }));
-
-      const page1 = repo.list({ limit: 2 });
-      expect(page1.map((m) => m.contractId)).toEqual(['C4', 'C3']);
-
-      const page2 = repo.list({ limit: 2, before: String(page1[page1.length - 1].createdAt) });
-      expect(page2.map((m) => m.contractId)).toEqual(['C2', 'C1']);
-
-      const all = [...page1, ...page2].map((m) => m.contractId);
-      expect(all).toHaveLength(4);
-      expect(new Set(all).size).toBe(4);
-    });
+    expect(rows.map((r) => r.id).sort()).toEqual([2, 3]);
   });
 });

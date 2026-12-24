@@ -185,7 +185,7 @@ export class MarketRepository {
     return rows.map(rowToMarket);
   }
 
-  list(opts: { status?: string[]; limit?: number; before?: string }): WatchedMarket[] {
+  list(opts: { status?: string[]; limit?: number; before?: number }): WatchedMarket[] {
     const { status, limit = 50, before } = opts;
     const cap = Math.min(limit, 500);
     const conditions: string[] = [];
@@ -195,7 +195,7 @@ export class MarketRepository {
       conditions.push(`status IN (${status.map(() => '?').join(',')})`);
       params.push(...status);
     }
-    if (before) {
+    if (before !== undefined) {
       conditions.push(`created_at < ?`);
       params.push(before);
     }
@@ -359,47 +359,21 @@ export class MarketRepository {
       .all() as any[];
   }
 
-  isFeatureEnabled(name: FeatureFlagName): boolean {
-    const row = this.db
-      .prepare(`SELECT enabled FROM feature_flags WHERE name = ?`)
-      .get(name) as { enabled: number } | undefined;
-    if (!row) {
-      return DEFAULT_FEATURE_FLAGS[name] ?? false;
-    }
-    return row.enabled === 1;
-  }
-
-  setFeatureFlag(name: FeatureFlagName, enabled: boolean): FeatureFlag {
-    const updatedAt = Date.now();
-    this.db
+  pruneFactoryRunsOlderThan(cutoffMs: number): number {
+    const result = this.db
       .prepare(
-        `INSERT INTO feature_flags (name, enabled, updated_at)
-         VALUES (@name, @enabled, @updatedAt)
-         ON CONFLICT(name) DO UPDATE SET
-           enabled = excluded.enabled,
-           updated_at = excluded.updated_at`,
+        `DELETE FROM factory_runs
+         WHERE at < ?
+           AND id NOT IN (
+             SELECT id FROM (
+               SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY at DESC, id DESC) AS rn
+               FROM factory_runs
+               WHERE outcome = 'created'
+             ) WHERE rn = 1
+           )`,
       )
-      .run({ name, enabled: enabled ? 1 : 0, updatedAt });
-    return { name, enabled, updatedAt };
-  }
-
-  listFeatureFlags(): FeatureFlag[] {
-    const rows = this.db
-      .prepare(`SELECT name, enabled, updated_at FROM feature_flags`)
-      .all() as { name: FeatureFlagName; enabled: number; updated_at: number }[];
-    const stored = new Map(rows.map((r) => [r.name, r]));
-    return (Object.keys(DEFAULT_FEATURE_FLAGS) as FeatureFlagName[]).map((name) => {
-      const row = stored.get(name);
-      return {
-        name,
-        enabled: row ? row.enabled === 1 : DEFAULT_FEATURE_FLAGS[name],
-        updatedAt: row ? row.updated_at : 0,
-      };
-    });
-  }
-
-  onModuleDestroy(): void {
-    this.db.close();
+      .run(cutoffMs);
+    return result.changes;
   }
 }
 

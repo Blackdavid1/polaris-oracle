@@ -2,9 +2,13 @@ import { ExecutionContext, HttpException, HttpStatus, UnauthorizedException } fr
 import { ConfigService } from '@nestjs/config';
 import { AdminGuard } from './admin.guard';
 
-describe('AdminGuard', () => {
-  const ADMIN_KEY = 'super-secret-admin-key';
-  const LOCKOUT_MS = 15 * 60 * 1000;
+function makeContext(headers: Record<string, string>, ip = '127.0.0.1'): ExecutionContext {
+  return {
+    switchToHttp: () => ({
+      getRequest: () => ({ headers, ip }),
+    }),
+  } as unknown as ExecutionContext;
+}
 
   function makeContext(ip: string, headers: Record<string, string | undefined> = {}): ExecutionContext {
     const request = { ip, headers, socket: { remoteAddress: ip } };
@@ -13,20 +17,15 @@ describe('AdminGuard', () => {
     } as unknown as ExecutionContext;
   }
 
-  function makeGuard(adminApiKey: string | undefined = ADMIN_KEY): AdminGuard {
-    const config = { get: () => adminApiKey } as unknown as ConfigService;
-    return new AdminGuard(config);
-  }
-
+describe('AdminGuard', () => {
   afterEach(() => {
     jest.useRealTimers();
   });
 
-  it('rejects when ADMIN_API_KEY is unset', () => {
-    const guard = makeGuard(undefined);
-    expect(() => guard.canActivate(makeContext('1.1.1.1', { 'x-admin-key': ADMIN_KEY }))).toThrow(
-      UnauthorizedException,
-    );
+  it('rejects every call when ADMIN_API_KEY is unset (fails closed), with 401 semantics', () => {
+    const guard = new AdminGuard(makeConfig(undefined));
+    expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'anything' }))).toThrow(UnauthorizedException);
+    expect(() => guard.canActivate(makeContext({}))).toThrow(UnauthorizedException);
   });
 
   it('rejects when the x-admin-key header is missing', () => {
@@ -128,5 +127,52 @@ describe('AdminGuard', () => {
       HttpException,
     );
     expect(guard.canActivate(makeContext('7.7.7.7', { 'x-admin-key': ADMIN_KEY }))).toBe(true);
+  });
+
+  it('locks out after repeated failures with 429', () => {
+    const guard = new AdminGuard(makeConfig('secret'));
+    for (let i = 0; i < 5; i++) {
+      expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }))).toThrow(UnauthorizedException);
+    }
+    expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }))).toThrow(HttpException);
+    try {
+      guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }));
+    } catch (err) {
+      expect((err as HttpException).getStatus()).toBe(HttpStatus.TOO_MANY_REQUESTS);
+    }
+  });
+
+  it('does not count failures older than the window toward a lockout', () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2024-01-01T00:00:00Z'));
+    const guard = new AdminGuard(makeConfig('secret'));
+
+    for (let i = 0; i < 4; i++) {
+      expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }))).toThrow(UnauthorizedException);
+    }
+
+    jest.advanceTimersByTime(16 * 60 * 1000);
+
+    expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }))).toThrow(UnauthorizedException);
+    expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }))).toThrow(UnauthorizedException);
+  });
+
+  it('removes expired lockout entries so the map shrinks', () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2024-01-01T00:00:00Z'));
+    const guard = new AdminGuard(makeConfig('secret'));
+    const lockouts = (guard as unknown as { lockouts: Map<string, unknown> }).lockouts;
+
+    for (let i = 0; i < 10; i++) {
+      expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }, `10.0.0.${i}`))).toThrow(
+        UnauthorizedException,
+      );
+    }
+    expect(lockouts.size).toBe(10);
+
+    jest.advanceTimersByTime(16 * 60 * 1000);
+
+    expect(guard.canActivate(makeContext({ 'x-admin-key': 'secret' }, '10.0.0.99'))).toBe(true);
+    expect(lockouts.size).toBe(0);
   });
 });
