@@ -746,11 +746,5 @@ that applies to fund-safety-critical code.
 
 ## Handsoff notes
 
-<!-- handsoff-issue-57 -->
-- #57: Multi-oracle-leg management UX for admins (rotate/add a RedStone or Reflector config post-creation)
-
-<!-- handsoff-issue-260 -->
-- #260: stellar.service.ts: deployMarket() is half-converted to deployAndInitialize(), leaving a syntax error and the old body after it
-
-<!-- handsoff-issue-261 -->
-- #261: stellar.service.ts: missing account-lock import, withRpcRetry called with the wrong argument order, and an undefined SacBalanceClient type
+<!-- handsoff-issue-336 -->
+- #336: dockerfile-entrypoint.spec.ts runs `npm run build` from inside the unit test suite
