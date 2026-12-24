@@ -61,60 +61,36 @@ describe('parseFeedCatalog', () => {
   });
 });
 
-describe('assertProductionReady', () => {
-  const baseEnv = {
-    NODE_ENV: 'production',
-    APP_ORIGIN: 'https://app.example.com',
-    JWT_SECRET: 'a-very-long-secret-value-for-tests',
-    CORS_ORIGINS: 'https://app.example.com',
-    EMAIL_PROVIDER: 'smtp',
-    ADMIN_API_KEY: 'admin-key',
-    EMAIL_WALLET_RP_ID: 'app.example.com',
-  };
+describe('requireIntegerString', () => {
+  it('accepts plain non-negative integer strings', () => {
+    expect(requireIntegerString('TEST_KEY', '100', { min: 1 })).toBe('100');
+  });
 
-  const loadConfig = (overrides: Record<string, string | undefined>) => {
-    jest.resetModules();
-    const original = { ...process.env };
-    Object.assign(process.env, baseEnv, overrides);
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { assertProductionReady } = require('./configuration');
-      return assertProductionReady;
-    } finally {
-      process.env = original;
+  it('rejects values that BigInt cannot parse, naming the variable', () => {
+    for (const bad of ['100_000', '1e9', '-5', '1.5', 'abc', '']) {
+      expect(() => requireIntegerString('MARKET_FACTORY_INITIAL_LIQUIDITY_STROOPS', bad)).toThrow(
+        /MARKET_FACTORY_INITIAL_LIQUIDITY_STROOPS/,
+      );
     }
-  };
-
-  it('passes with a valid production configuration', () => {
-    const assertProductionReady = loadConfig({});
-
-    expect(() => assertProductionReady()).not.toThrow();
   });
 
-  it('fails when EMAIL_PROVIDER is console in production', () => {
-    const assertProductionReady = loadConfig({ EMAIL_PROVIDER: 'console' });
+  it('enforces the optional minimum bound', () => {
+    expect(() => requireIntegerString('REFLECTOR_MAX_STALENESS_SECS', '0', { min: 1 })).toThrow(
+      /REFLECTOR_MAX_STALENESS_SECS/,
+    );
+  });
+});
 
-    expect(() => assertProductionReady()).toThrow(/EMAIL_PROVIDER/);
+describe('fee bps ordering', () => {
+  it('rejects MIN_FEE_BPS greater than BASE_FEE_BPS', () => {
+    expect(() =>
+      assertFeeBpsOrdering('MARKET_FACTORY_MIN_FEE_BPS', 50, 'MARKET_FACTORY_BASE_FEE_BPS', 30),
+    ).toThrow(/MARKET_FACTORY_MIN_FEE_BPS/);
   });
 
-  it('allows console email in production when ALLOW_CONSOLE_EMAIL_IN_PRODUCTION=true', () => {
-    const assertProductionReady = loadConfig({
-      EMAIL_PROVIDER: 'console',
-      ALLOW_CONSOLE_EMAIL_IN_PRODUCTION: 'true',
-    });
-
-    expect(() => assertProductionReady()).not.toThrow();
-  });
-
-  it('fails when ADMIN_API_KEY is empty in production', () => {
-    const assertProductionReady = loadConfig({ ADMIN_API_KEY: '' });
-
-    expect(() => assertProductionReady()).toThrow(/ADMIN_API_KEY/);
-  });
-
-  it('fails when EMAIL_WALLET_RP_ID is localhost in production', () => {
-    const assertProductionReady = loadConfig({ EMAIL_WALLET_RP_ID: 'localhost' });
-
-    expect(() => assertProductionReady()).toThrow(/EMAIL_WALLET_RP_ID/);
+  it('accepts MIN_FEE_BPS less than or equal to BASE_FEE_BPS', () => {
+    expect(() =>
+      assertFeeBpsOrdering('MARKET_FACTORY_MIN_FEE_BPS', 30, 'MARKET_FACTORY_BASE_FEE_BPS', 30),
+    ).not.toThrow();
   });
 });

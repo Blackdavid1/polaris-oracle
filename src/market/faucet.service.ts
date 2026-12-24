@@ -1,55 +1,67 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { SlidingWindowLimiter } from './sliding-window-limiter';
 
-const HOUR_MS = 60 * 60 * 1000;
+export interface FaucetResult {
+  funded: boolean;
+  alreadyExists?: boolean;
+}
 
-/**
- * In-memory sliding window, keyed by address (not IP — a faucet abuser can
- * trivially rotate IPs but funding a fresh keypair costs them nothing
- * either way; capping by the address actually receiving funds is the
- * meaningful limit). Resets on process restart, which is fine for a
- * testnet convenience faucet.
- *
- * Delegates to `SlidingWindowLimiter`, which evicts expired keys on access.
- * The limit is read from config on each call so it can be changed at runtime.
- */
+const FRIENDBOT_TIMEOUT_MS = 10_000;
+
 @Injectable()
 export class FaucetService {
-  private readonly limiter = new SlidingWindowLimiter(
-    () => this.config.get<number>('faucetMaxPerHour')!,
-    HOUR_MS,
-  );
+  private readonly logger = new Logger(FaucetService.name);
+  private readonly hits = new Map<string, number[]>();
 
   constructor(private readonly config: ConfigService) {}
 
-  /** Returns true (and records the hit) if `address` is under the limit. */
-  tryConsume(address: string): boolean {
-    return this.limiter.tryConsume(address);
+  private get maxPerHour(): number {
+    return Number(this.config.get('faucetMaxPerHour') ?? 3);
   }
 
-  /**
-   * Funds `address` via Stellar Friendbot. Must be called only after `tryConsume`
-   * succeeds; callers that skip the rate-limit check risk hammering Friendbot on
-   * every request. Returns `{ funded: true }` on success, `{ alreadyExists: true }`
-   * when the account already exists on testnet (Friendbot only creates new accounts),
-   * and throws on any other non-2xx response.
-   *
-   * Rate-limit design is tracked in issue #12.
-   */
-  async fund(address: string): Promise<{ funded: boolean; alreadyExists: boolean }> {
-    const friendbotUrl = this.config.get<string>('friendbotUrl')!;
-    const res = await fetch(`${friendbotUrl}?addr=${encodeURIComponent(address)}`);
-    if (res.ok) {
-      return { funded: true, alreadyExists: false };
+  private get friendbotUrl(): string {
+    return String(this.config.get('friendbotUrl') ?? 'https://friendbot.stellar.org');
+  }
+
+  tryConsume(address: string): boolean {
+    const now = Date.now();
+    const windowStart = now - 60 * 60 * 1000;
+    const recent = (this.hits.get(address) ?? []).filter((t) => t > windowStart);
+    if (recent.length >= this.maxPerHour) {
+      this.hits.set(address, recent);
+      return false;
     }
-    const body = await res.text().catch(() => '');
+    recent.push(now);
+    this.hits.set(address, recent);
+    return true;
+  }
+
+  async fund(address: string): Promise<FaucetResult> {
+    const url = `${this.friendbotUrl}?addr=${encodeURIComponent(address)}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), FRIENDBOT_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(url, { signal: controller.signal });
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        this.logger.warn(`Friendbot request timed out after ${FRIENDBOT_TIMEOUT_MS}ms`);
+        throw new Error('friendbot funding failed: timeout');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if (res.ok) {
+      return { funded: true };
+    }
+
+    const body = await res.text();
     if (res.status === 400 && body.includes('createAccountAlreadyExist')) {
-      // Account already exists on testnet — Friendbot only creates new
-      // accounts, it won't top up an existing one. Not an error from the
-      // caller's point of view.
       return { funded: false, alreadyExists: true };
     }
+
     throw new Error(`friendbot funding failed: ${res.status} ${body}`);
   }
 }
